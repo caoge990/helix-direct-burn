@@ -1,0 +1,967 @@
+/* HELIX 直接燃烧页：只读链上数据 + 由浏览器钱包签名发送 approve / burnForPower。
+ * 不保存私钥/助记词，不经过后端广播，也不使用托管节点或中继。 */
+(function () {
+  "use strict";
+
+  const RPC_LIST = ["https://rpc.anubispace.org", "https://rpc2.anubispace.org"];
+  const CHAIN_ID = 6714;
+  const CHAIN_HEX = "0x1a3a";
+  const A = {
+    LGNS: "0x4D1D808a081FdAc440703b3765FC61f8028C06B8",
+    LEDGER: "0x9E68F61E2615cc1D2C4a2D0026bFc1EBFdf68C1b",
+    GATE: "0xb975Fd9B03fF440d6a43a52A7F072154CB520a4B",
+    CLOCK: "0x6C5352E15A8327C3F44898FE220100Edc2989C58",
+    EXPLORER: "https://browser.anubispace.org"
+  };
+  const SEL = {
+    burnForPower: "0xffa6b88a",
+    approve: "0x095ea7b3",
+    balanceOf: "0x70a08231",
+    allowance: "0xdd62ed3e",
+    stakeOf: "0x42623360",
+    burnEpochOf: "0x99e02c2d",
+    currentDay: "0x5c9302c9",
+    currentEpoch: "0x76671808"
+  };
+  const AMOUNT = 500n * 10n ** 9n; // LGNS has 9 decimals
+  const STAKE_MIN = 20000n * 10n ** 9n;
+  const GAS_LIMIT = 450000n;
+  const APPROVE_GAS = 150000n;
+  const EST_GAS = 300000n; // 直接的 burnForPower 通常约 27~30 万 gas
+  const OPEN_SEC = 43140; // 11:59:00 UTC+8
+  const GRACE_SEC = 300;
+  const PRESET_GWEI = [12, 30, 60, 120, 300, 1000];
+  const RPC_TIMEOUT_MS = 7000;
+
+  const $ = (id) => document.getElementById(id);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const hexBig = (h) => (h && h !== "0x" ? BigInt(h) : 0n);
+  const padAddr = (a) => String(a).toLowerCase().replace(/^0x/, "").padStart(64, "0");
+  const u256 = (n) => BigInt(n).toString(16).padStart(64, "0");
+  const shortAddr = (a) => (a ? a.slice(0, 6) + "…" + a.slice(-4) : "");
+
+  const state = {
+    eth: null,
+    boundEth: null,
+    me: null,
+    chainId: null,
+    epoch: null,
+    day: null,
+    blockNum: null,
+    blockTs: null,
+    skew: 0,
+    phase: null,
+    targetChainTs: null,
+    targetLocalTs: null,
+    netGasWei: null,
+    stake: null,
+    lgns: null,
+    allowance: null,
+    burnEpoch: null,
+    dai: null,
+    sim: null,
+    armed: false,
+    windowFailSince: null,
+    busy: false,
+    busyKind: "",
+    refreshing: false,
+    looping: false,
+    fastChecking: false,
+    lastLoopErrAt: 0,
+    gasInit: false,
+    gasEdited: false,
+    lastSuccessHash: null
+  };
+
+  // --------------------------------------------------------------------- utils
+  function log(msg, cls) {
+    const el = $("log");
+    if (!el) return;
+    const d = new Date();
+    const t = String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0") + ":" + String(d.getSeconds()).padStart(2, "0") + "." + String(d.getMilliseconds()).padStart(3, "0");
+    const line = document.createElement("div");
+    line.textContent = t + "  " + String(msg);
+    if (cls) line.className = cls;
+    el.prepend(line);
+    while (el.childNodes.length > 260) el.removeChild(el.lastChild);
+  }
+
+  let toastTimer = null;
+  function toast(msg, cls) {
+    const t = $("toast");
+    if (!t) return;
+    t.textContent = String(msg);
+    t.className = "toast" + (cls ? " " + cls : "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.add("hidden"), 5000);
+  }
+
+  function fmtLgns(wei) {
+    if (wei == null) return "—";
+    const n = Number(wei) / 1e9;
+    return n.toLocaleString("zh-CN", { maximumFractionDigits: n >= 100 ? 2 : 6 });
+  }
+
+  function fmtDai(wei) {
+    if (wei == null) return "—";
+    const n = Number(wei) / 1e18;
+    const frac = n > 0 && n < 0.01 ? 6 : 4;
+    return n.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: frac }) + " DAI";
+  }
+
+  function fmtNum(n) {
+    return Number(n).toLocaleString("zh-CN", { maximumFractionDigits: 2 });
+  }
+
+  function fmtCountdown(totalSec) {
+    totalSec = Math.max(0, Math.floor(totalSec));
+    const d = Math.floor(totalSec / 86400);
+    const h = Math.floor((totalSec % 86400) / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    const pad = (v) => String(v).padStart(2, "0");
+    return (d ? d + "天 " : "") + pad(h) + ":" + pad(m) + ":" + pad(s);
+  }
+
+  function fmtBj(unix) {
+    try {
+      return new Intl.DateTimeFormat("zh-CN", {
+        timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+        hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false
+      }).format(new Date(unix * 1000));
+    } catch (_) {
+      return new Date(unix * 1000).toISOString();
+    }
+  }
+
+  function parseGwei(raw) {
+    const s = String(raw == null ? "" : raw).trim().replace(/,/g, "");
+    if (!/^\d+(\.\d{1,9})?$/.test(s)) return null;
+    const parts = s.split(".");
+    const whole = BigInt(parts[0] || "0");
+    const frac = BigInt(((parts[1] || "") + "000000000").slice(0, 9));
+    const wei = whole * 1000000000n + frac;
+    return wei > 0n ? wei : null;
+  }
+
+  function suggestedGwei() {
+    if (state.netGasWei == null) return null;
+    return Math.max(1, Math.round(Number(state.netGasWei) / 1e9));
+  }
+
+  function selectedGasWei() {
+    return parseGwei($("gasPrice").value);
+  }
+
+  function isUserReject(e) {
+    return !!(e && (e.code === 4001 || e.code === "4001" || /user rejected|user denied|rejected the request|denied transaction/i.test(String(e.message || e))));
+  }
+
+  function decodeRevert(e) {
+    const rawMsg = String((e && e.message) || e || "");
+    let d = e && e.data;
+    if (d && typeof d === "object") d = d.data || d.message || "";
+    let h = String(d || "").replace(/^0x/, "");
+    if (!h) {
+      const m = rawMsg.match(/(0x[0-9a-fA-F]{8,})/);
+      if (m) h = m[1].slice(2);
+    }
+    const pos = h.indexOf("08c379a0");
+    if (pos >= 0 && h.length >= pos + 8 + 128) {
+      const len = parseInt(h.slice(pos + 8 + 64, pos + 8 + 128), 16);
+      if (Number.isFinite(len) && len > 0 && len < 2000) {
+        const hex = h.slice(pos + 8 + 128, pos + 8 + 128 + len * 2);
+        let s = "";
+        for (let i = 0; i + 1 < hex.length; i += 2) s += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
+        if (s) return s;
+      }
+    }
+    return rawMsg || "未知错误";
+  }
+
+  function friendlyError(e) {
+    return decodeRevert(e).replace(/\s+/g, " ").slice(0, 260);
+  }
+
+  // ---------------------------------------------------------------------- RPC
+  async function rpc(method, params) {
+    let last = null;
+    for (const url of RPC_LIST) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), RPC_TIMEOUT_MS);
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: params || [] }),
+          signal: ctrl.signal,
+          cache: "no-store"
+        });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const j = await res.json();
+        if (j.error) {
+          const e = new Error(j.error.message || "RPC error");
+          e.data = j.error.data;
+          e.rpcError = true;
+          throw e;
+        }
+        return j.result;
+      } catch (e) {
+        last = e;
+        if (e && e.rpcError) throw e;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    throw last || new Error("RPC 不可用");
+  }
+
+  function ethCall(to, data, from) {
+    const c = { to, data };
+    if (from) c.from = from;
+    return rpc("eth_call", [c, "latest"]);
+  }
+
+  async function simulateBurn(me) {
+    try {
+      await rpc("eth_call", [{ from: me, to: A.LEDGER, data: SEL.burnForPower + u256(AMOUNT) }, "latest"]);
+      return { ok: true, error: "" };
+    } catch (e) {
+      return { ok: false, error: decodeRevert(e) };
+    }
+  }
+
+  async function waitReceipt(hash, timeoutMs) {
+    const start = Date.now();
+    while (Date.now() - start < (timeoutMs || 120000)) {
+      try {
+        const rc = await rpc("eth_getTransactionReceipt", [hash]);
+        if (rc && rc.blockNumber) return rc;
+      } catch (_) {}
+      await sleep(450);
+    }
+    return null;
+  }
+
+  // --------------------------------------------------------------- chain state
+  async function readBase() {
+    const [block, gpHex, epochHex, dayHex] = await Promise.all([
+      rpc("eth_getBlockByNumber", ["latest", false]),
+      rpc("eth_gasPrice", []),
+      ethCall(A.CLOCK, SEL.currentEpoch),
+      ethCall(A.CLOCK, SEL.currentDay)
+    ]);
+    const blockTs = Number(hexBig(block.timestamp));
+    const now = Math.floor(Date.now() / 1000);
+    state.blockNum = parseInt(block.number, 16);
+    state.blockTs = blockTs;
+    state.skew = now - blockTs;
+    state.epoch = Number(hexBig(epochHex));
+    state.day = Number(hexBig(dayHex));
+    state.netGasWei = hexBig(gpHex);
+
+    const chainNow = now - state.skew;
+    const dayStart = Math.floor((chainNow + 28800) / 86400) * 86400 - 28800;
+    const todayOpen = dayStart + OPEN_SEC;
+    if (chainNow < todayOpen) {
+      state.phase = "before";
+      state.targetChainTs = todayOpen;
+    } else if (chainNow <= todayOpen + GRACE_SEC) {
+      state.phase = "open";
+      state.targetChainTs = todayOpen;
+    } else {
+      state.phase = "done";
+      state.targetChainTs = todayOpen + 86400;
+    }
+    state.targetLocalTs = state.targetChainTs + state.skew;
+  }
+
+  async function readWallet() {
+    if (!state.me) {
+      state.stake = null;
+      state.lgns = null;
+      state.allowance = null;
+      state.burnEpoch = null;
+      state.dai = null;
+      state.sim = null;
+      return;
+    }
+    const me = state.me;
+    const a = padAddr(me);
+    const [stakeHex, lgnsHex, allowanceHex, burnEpochHex, daiHex] = await Promise.all([
+      ethCall(A.GATE, SEL.stakeOf + a, me),
+      ethCall(A.LGNS, SEL.balanceOf + a),
+      ethCall(A.LGNS, SEL.allowance + a + padAddr(A.LEDGER)),
+      ethCall(A.GATE, SEL.burnEpochOf + a, me),
+      rpc("eth_getBalance", [me, "latest"])
+    ]);
+    state.stake = hexBig(stakeHex);
+    state.lgns = hexBig(lgnsHex);
+    state.allowance = hexBig(allowanceHex);
+    state.burnEpoch = Number(hexBig(burnEpochHex));
+    state.dai = hexBig(daiHex);
+    state.sim = await simulateBurn(me);
+  }
+
+  async function refreshAll() {
+    if (state.refreshing) return;
+    state.refreshing = true;
+    try {
+      await readBase();
+      if (state.eth) {
+        try {
+          state.chainId = parseInt(await state.eth.request({ method: "eth_chainId" }), 16);
+        } catch (_) {}
+      }
+      if (!state.gasInit && !state.gasEdited && !$("gasPrice").value) {
+        const sg = suggestedGwei();
+        if (sg != null) $("gasPrice").value = String(sg);
+        state.gasInit = true;
+      }
+      if (state.me) await readWallet();
+      else await readWallet();
+      render();
+    } catch (e) {
+      const now = Date.now();
+      if (now - state.lastLoopErrAt > 10000) {
+        state.lastLoopErrAt = now;
+        log("读取链上状态失败：" + friendlyError(e), "bad");
+      }
+      render();
+    } finally {
+      state.refreshing = false;
+    }
+  }
+
+  // ------------------------------------------------------------- wallet helpers
+  function pickProvider() {
+    const cands = [
+      window.ethereum,
+      window.okxwallet && window.okxwallet.ethereum ? window.okxwallet.ethereum : window.okxwallet,
+      window.bitkeep && window.bitkeep.ethereum,
+      window.tokenpocket && window.tokenpocket.ethereum,
+      window.rabby,
+      window.web3 && window.web3.currentProvider
+    ];
+    for (const p of cands) {
+      if (p && typeof p.request === "function") return p;
+    }
+    return null;
+  }
+
+  function bindProviderEvents(eth) {
+    if (!eth || state.boundEth === eth) return;
+    state.boundEth = eth;
+    try {
+      if (typeof eth.on === "function") {
+        eth.on("accountsChanged", (accounts) => {
+          state.me = (accounts && accounts[0]) || null;
+          state.armed = false;
+          state.windowFailSince = null;
+          state.busy = false;
+          state.busyKind = "";
+          log(state.me ? "钱包账户已切换：" + state.me : "钱包连接已断开", "warn");
+          refreshAll();
+        });
+        eth.on("chainChanged", (cid) => {
+          const n = typeof cid === "string" ? parseInt(cid, 16) : Number(cid);
+          state.chainId = Number.isFinite(n) ? n : null;
+          state.armed = false;
+          state.windowFailSince = null;
+          log("钱包网络已切换：chainId " + (state.chainId == null ? "未知" : state.chainId), "warn");
+          refreshAll();
+        });
+        eth.on("disconnect", () => {
+          state.me = null;
+          state.chainId = null;
+          state.armed = false;
+          log("钱包连接已断开", "warn");
+          refreshAll();
+        });
+      }
+    } catch (_) {}
+  }
+
+  async function ensureChain(eth) {
+    let cid;
+    try {
+      cid = parseInt(await eth.request({ method: "eth_chainId" }), 16);
+    } catch (_) {
+      cid = null;
+    }
+    if (cid === CHAIN_ID) {
+      state.chainId = cid;
+      return;
+    }
+    try {
+      await eth.request({ method: "wallet_switchEthereumChain", params: [{ chainId: CHAIN_HEX }] });
+    } catch (e) {
+      if (e && e.code === 4902) {
+        await eth.request({
+          method: "wallet_addEthereumChain",
+          params: [{
+            chainId: CHAIN_HEX,
+            chainName: "Anubis",
+            nativeCurrency: { name: "DAI", symbol: "DAI", decimals: 18 },
+            rpcUrls: RPC_LIST,
+            blockExplorerUrls: [A.EXPLORER]
+          }]
+        });
+      } else {
+        throw e;
+      }
+    }
+    state.chainId = parseInt(await eth.request({ method: "eth_chainId" }), 16);
+    if (state.chainId !== CHAIN_ID) throw new Error("钱包网络不是 Anubis（chainId 6714）");
+  }
+
+  let connecting = false;
+  async function connectWallet() {
+    if (connecting || state.busy) return;
+    connecting = true;
+    try {
+      const eth = pickProvider();
+      if (!eth) {
+        log("没有检测到浏览器钱包扩展。请用装有 MetaMask / OKX 等钱包的浏览器打开本页。", "bad");
+        toast("未检测到钱包扩展", "bad");
+        return;
+      }
+      state.eth = eth;
+      bindProviderEvents(eth);
+      const accounts = await eth.request({ method: "eth_requestAccounts" });
+      if (!accounts || !accounts[0]) throw new Error("钱包没有返回账户");
+      state.me = accounts[0];
+      await ensureChain(eth);
+      state.chainId = parseInt(await eth.request({ method: "eth_chainId" }), 16);
+      log("钱包已连接：" + state.me + "（chainId " + state.chainId + "）", "ok");
+      await refreshAll();
+    } catch (e) {
+      if (isUserReject(e)) log("你在钱包中取消了连接/切网", "warn");
+      else log("连接失败：" + friendlyError(e), "bad");
+    } finally {
+      connecting = false;
+    }
+  }
+
+  // -------------------------------------------------------------- eligibility
+  function eligibility() {
+    const gas = selectedGasWei();
+    const reserve = gas != null ? GAS_LIMIT * gas : null;
+    const burned = state.burnEpoch != null && state.burnEpoch !== 0 && state.epoch != null && state.burnEpoch >= state.epoch;
+    const okChain = !!state.me && state.chainId === CHAIN_ID;
+    const okStake = state.stake != null && state.stake >= STAKE_MIN;
+    const okLgns = state.lgns != null && state.lgns >= AMOUNT;
+    const okAlw = state.allowance != null && state.allowance >= AMOUNT;
+    const okEpoch = state.burnEpoch != null && state.epoch != null && !burned;
+    const okDai = state.dai != null && reserve != null && state.dai >= reserve;
+    const okSim = !!state.sim && state.sim.ok;
+    const readyNoSim = !!state.me && okChain && okStake && okLgns && okAlw && okEpoch && okDai && gas != null;
+    return { gas, reserve, burned, okChain, okStake, okLgns, okAlw, okEpoch, okDai, okSim, readyNoSim, readyToBurn: readyNoSim && okSim };
+  }
+
+  function missingText(e) {
+    const arr = [];
+    if (!state.me) arr.push("未连接钱包");
+    if (state.me && !e.okChain) arr.push(state.chainId == null ? "网络链 ID 未知" : "网络不是 Anubis（" + state.chainId + "）");
+    if (state.me && !e.okStake) arr.push("长期质押不足 20,000");
+    if (state.me && !e.okLgns) arr.push("LGNS 不足 500");
+    if (state.me && !e.okAlw) arr.push("尚未授权 500 LGNS 给 LEDGER");
+    if (state.me && !e.okEpoch) arr.push("本周期已烧过");
+    if (state.me && !e.okDai) arr.push("DAI 不足预留" + (e.reserve != null ? "（" + fmtDai(e.reserve) + "）" : "（gasPrice 无效）"));
+    if (e.gas == null) arr.push("gasPrice 无效");
+    return arr.join("、") || "条件未满足";
+  }
+
+  // -------------------------------------------------------------------- render
+  function chk(kind, label, detail) {
+    const icon = kind === "ok" ? "✓" : kind === "bad" ? "!" : "…";
+    return '<li class="chk ' + kind + '"><span class="chk-dot">' + icon + '</span><div class="chk-main"><div class="label">' + esc(label) + '</div>' + (detail ? '<div class="detail">' + esc(detail) + '</div>' : '') + '</div></li>';
+  }
+
+  function render() {
+    if (!$("gasPrice")) return;
+    const e = eligibility();
+    const gasWei = e.gas;
+    const reserve = e.reserve;
+
+    // Hero
+    if (state.phase === "before") {
+      $("openState").textContent = "等待开放";
+      $("openState").className = "pill";
+    } else if (state.phase === "open") {
+      $("openState").textContent = "窗口开放中";
+      $("openState").className = "pill ok";
+    } else if (state.phase === "done") {
+      $("openState").textContent = "今日已结束";
+      $("openState").className = "pill warn";
+    } else {
+      $("openState").textContent = "读取中";
+      $("openState").className = "pill";
+    }
+
+    if (state.phase === "open") {
+      $("nextOpen").textContent = "本窗口开放中（以链上模拟通过为准）";
+    } else if (state.targetChainTs != null) {
+      $("nextOpen").textContent = "下次开放 " + fmtBj(state.targetChainTs) + "（UTC+8）";
+    } else {
+      $("nextOpen").textContent = "—";
+    }
+
+    let armText = "未开启自动";
+    if (state.busyKind === "approve") armText = "正在等待授权确认";
+    else if (state.busyKind === "burn") armText = "正在等待燃烧确认";
+    else if (state.armed) armText = state.phase === "open" ? "自动已开启 · 等待模拟通过" : "自动已开启 · 到点弹钱包";
+    $("armState").textContent = armText;
+
+    let skewText = "";
+    if (state.skew === 0) skewText = "与链上同步";
+    else if (state.skew > 0) skewText = "本机比链上快 " + state.skew + " 秒";
+    else skewText = "本机比链上慢 " + Math.abs(state.skew) + " 秒";
+    $("chainInfo").textContent = state.epoch == null ? "—" : "校时：" + skewText + " · 区块 #" + state.blockNum + " · epoch " + state.epoch + " · day " + state.day;
+
+    // KPI cards
+    $("kStake").textContent = state.stake == null ? "—" : fmtLgns(state.stake);
+    $("kLgns").textContent = state.lgns == null ? "—" : fmtLgns(state.lgns);
+    $("kDai").textContent = state.dai == null ? "—" : fmtDai(state.dai);
+    $("kDaiSub").textContent = reserve != null ? "需预留 " + fmtDai(reserve) : "原生余额";
+    $("kEpoch").textContent = state.burnEpoch == null ? "—" : (e.burned ? "已烧" : "未烧");
+    $("kEpochSub").textContent = state.burnEpoch == null ? "每钱包 7 天一次" : "burnEpoch " + state.burnEpoch + " / 当前 " + (state.epoch == null ? "—" : state.epoch);
+
+    // Gas cost display
+    const sg = suggestedGwei();
+    $("gasHint").textContent = sg == null ? "尚未读到 eth_gasPrice；可手动填写" : "当前网络建议价 " + sg + " gwei（eth_gasPrice）；可手动修改，低价可能不成交";
+    $("reserve").textContent = reserve == null ? "—" : fmtDai(reserve);
+    const estWei = gasWei != null ? EST_GAS * gasWei : null;
+    $("estCost").textContent = estWei == null ? "—" : fmtDai(estWei);
+
+    // Checklist: first 7 items are preparation; item 8 is live window simulation.
+    const parts = [];
+    let prepOk = 0;
+    const addPrep = (ok, label, detail) => {
+      parts.push(chk(ok ? "ok" : "bad", label, detail));
+      if (ok) prepOk++;
+    };
+    if (state.me) {
+      parts.push(chk("ok", "钱包已连接", state.me));
+      prepOk++;
+    } else {
+      parts.push(chk("warn", "钱包已连接", "点击底部「连接钱包」"));
+    }
+    if (state.me) {
+      parts.push(state.chainId === CHAIN_ID ? chk("ok", "网络：Anubis（chainId 6714）", "已连接正确网络") : chk("bad", "网络：Anubis（chainId 6714）", "当前链 ID " + (state.chainId == null ? "未知" : state.chainId) + "，请连接/切换"));
+      if (state.chainId === CHAIN_ID) prepOk++;
+    } else {
+      parts.push(chk("warn", "网络：Anubis（chainId 6714）", "连接后自动确认"));
+    }
+    if (!state.me) {
+      parts.push(chk("warn", "长期质押 ≥ 20,000", "连接后自动读取"));
+      parts.push(chk("warn", "本周期未燃烧", "连接后自动读取"));
+      parts.push(chk("warn", "LGNS 余额 ≥ 500", "连接后自动读取"));
+      parts.push(chk("warn", "已授权 LEDGER ≥ 500 LGNS", "连接后自动读取"));
+      parts.push(chk("warn", "钱包 DAI 足够预留", "连接后按所选 gasPrice 检查"));
+    } else {
+      addPrep(e.okStake, "长期质押 ≥ 20,000", "当前 " + fmtLgns(state.stake) + " / 需要 ≥ 20,000");
+      addPrep(e.okEpoch, "本周期未燃烧", "burnEpoch " + (state.burnEpoch == null ? "—" : state.burnEpoch) + " / 当前 epoch " + (state.epoch == null ? "—" : state.epoch) + "（每 7 天一次）");
+      addPrep(e.okLgns, "LGNS 余额 ≥ 500", "当前 " + fmtLgns(state.lgns) + " / 需要 ≥ 500");
+      addPrep(e.okAlw, "已授权 LEDGER ≥ 500 LGNS", "allowance " + fmtLgns(state.allowance) + " / 需要 ≥ 500");
+      addPrep(e.okDai, "钱包 DAI 足够预留", "当前 " + fmtDai(state.dai) + " / 需预留 " + (reserve == null ? "—（gasPrice 无效）" : fmtDai(reserve)));
+    }
+
+    let simKind = "warn";
+    let simLabel = "窗口与链上模拟";
+    let simDetail = "连接钱包后检测";
+    if (state.me) {
+      if (state.sim && state.sim.ok) {
+        simKind = "ok";
+        simLabel = "链上模拟通过";
+        simDetail = "burnForPower(500e9) 当前可执行";
+      } else if (state.phase === "before") {
+        simKind = "warn";
+        simLabel = "等待窗口开放";
+        simDetail = "11:59 开放且模拟通过后，页面才会启用燃烧";
+      } else if (state.phase === "open") {
+        simKind = "bad";
+        simLabel = "窗口期但链上模拟未通过";
+        simDetail = (state.sim && state.sim.error) || "未知原因";
+      } else {
+        simKind = "warn";
+        simLabel = "今日窗口已结束（或名额已满）";
+        simDetail = "以链上模拟为准；当前：" + ((state.sim && state.sim.error) || "—");
+      }
+    }
+    parts.push(chk(simKind, simLabel, simDetail));
+    $("checklist").innerHTML = parts.join("");
+    $("checkSummary").textContent = prepOk + "/7 资格 · " + (!state.me ? "未连接" : (state.sim && state.sim.ok ? "可烧" : (state.phase === "open" ? "窗口期" : "等待窗口")));
+
+    // Approve button
+    const approved = state.me && state.allowance != null && state.allowance >= AMOUNT;
+    $("btnApprove").disabled = !state.me || !e.okChain || approved || state.busy;
+    $("btnApprove").textContent = approved ? "已授权 500 LGNS" : (state.busyKind === "approve" ? "等待授权确认…" : "授权 500 LGNS 给 LEDGER");
+    $("approveHint").textContent = approved
+      ? "已授权 500 LGNS 给 LEDGER，无需重复授权。"
+      : "授权是真实交易，只允许 LEDGER 拉取 500 LGNS；会改变钱包 nonce（直接模式无需离线签名包）。";
+
+    // Burn button + hint
+    $("btnBurn").disabled = !e.readyToBurn || state.busy;
+    $("btnBurn").textContent = state.busyKind === "burn" ? "等待钱包/链上确认…" : "立即燃烧 500 LGNS";
+    let hintCls = "hint";
+    let hintText = "";
+    if (!state.me) {
+      hintText = "请先连接钱包；只有窗口开放且链上模拟通过时，燃烧按钮才会启用。";
+    } else if (state.busyKind === "approve") {
+      hintText = "请在钱包中确认授权交易…";
+    } else if (state.busyKind === "burn") {
+      hintText = "交易请求已发出，请在钱包确认；等待回执期间不要重复发送。";
+    } else if (!e.okChain) {
+      hintText = "请先在钱包切到 Anubis 网络（chainId 6714），再点「连接钱包」确认。";
+      hintCls += " bad";
+    } else if (!e.readyNoSim) {
+      hintText = "还差：" + missingText(e);
+      hintCls += " warn";
+    } else if (e.okSim) {
+      hintText = "链上模拟通过，可以点击立即燃烧。请在钱包确认；低价不保证进块。";
+      hintCls += " ok";
+    } else if (state.phase === "before") {
+      hintText = "资格已就绪，等待 11:59 开放。可以开启「自动弹钱包」：钱包会在窗口开放、链上模拟通过时弹出（约 11:59:00 后 1 秒内），你仍需亲手确认；没有托管节点/中继，不能保证秒抢。";
+    } else if (state.phase === "open") {
+      hintText = "窗口期但链上模拟未通过：" + ((state.sim && state.sim.error) || "未知原因");
+      hintCls += " bad";
+    } else {
+      hintText = "今日窗口已结束（以链上模拟为准）；明天再来。当前模拟：" + ((state.sim && state.sim.error) || "—");
+    }
+    $("burnHint").className = hintCls;
+    $("burnHint").textContent = hintText;
+
+    // Dock / arm buttons
+    $("btnConnect").textContent = state.me ? "刷新状态" : "连接钱包";
+    $("btnConnect").disabled = state.busy;
+    $("btnArm").disabled = !e.readyNoSim || state.armed || state.busy;
+    $("btnArm").textContent = state.armed ? "已开启自动弹钱包" : "开启自动弹钱包";
+    $("btnStop").classList.toggle("hidden", !state.armed);
+    $("btnStop").disabled = state.busy;
+    $("addr").textContent = state.me ? shortAddr(state.me) : "未连接";
+    $("addr").title = state.me || "";
+
+    // Fee table
+    const presets = PRESET_GWEI.slice();
+    const rawSel = parseFloat(String($("gasPrice").value || "").replace(/,/g, ""));
+    if (Number.isFinite(rawSel) && rawSel > 0 && !presets.some((x) => Math.abs(x - rawSel) < 1e-9)) presets.push(rawSel);
+    presets.sort((a, b) => a - b);
+    $("feeRows").innerHTML = presets.map((p) => {
+      const wei = parseGwei(String(p));
+      if (!wei) return "";
+      const isCur = Number.isFinite(rawSel) && Math.abs(p - rawSel) < 1e-9;
+      return '<tr class="' + (isCur ? "cur" : "") + '"><td>' + esc(fmtNum(p)) + " gwei" + (isCur ? " · 当前" : "") + "</td><td>" + esc(fmtDai(GAS_LIMIT * wei)) + "</td><td>" + esc(fmtDai(EST_GAS * wei)) + "</td></tr>";
+    }).join("");
+    $("feeNote").textContent = "按 gasLimit 450,000、成功约 300,000 gas 估算；当前 eth_gasPrice 建议 " + (sg == null ? "—" : sg + " gwei") + "；以钱包确认页和回执为准。";
+  }
+
+  // --------------------------------------------------------------------- tick
+  function tick() {
+    const el = $("countdown");
+    if (!el) return;
+    let sec = null;
+    if (state.targetLocalTs != null) sec = Math.max(0, state.targetLocalTs - Math.floor(Date.now() / 1000));
+    if (state.phase === "open") sec = 0;
+    el.textContent = sec == null ? "--:--:--" : fmtCountdown(sec);
+    el.classList.toggle("near", state.phase === "before" && sec != null && sec <= 60);
+  }
+
+  // ------------------------------------------------------------------- actions
+  function showWin(rc, hash) {
+    let fee = null;
+    try {
+      fee = hexBig(rc.gasUsed) * hexBig(rc.effectiveGasPrice || rc.gasPrice || "0x0");
+    } catch (_) {}
+    $("winBlock").textContent = rc && rc.blockNumber ? parseInt(rc.blockNumber, 16).toLocaleString("zh-CN") : "—";
+    $("winFee").textContent = fee == null ? "—" : fmtDai(fee);
+    $("winHash").textContent = hash || "—";
+    const link = A.EXPLORER + "/tx/" + hash;
+    $("winLink").href = link;
+    $("winModal").classList.remove("hidden");
+  }
+
+  async function approve() {
+    if (state.busy) return;
+    if (!state.me || !state.eth) {
+      log("请先连接钱包", "warn");
+      return;
+    }
+    const gasWei = selectedGasWei();
+    if (gasWei == null) {
+      log("请先填写有效的 gasPrice", "warn");
+      return;
+    }
+    state.busy = true;
+    state.busyKind = "approve";
+    state.armed = false;
+    render();
+    try {
+      await ensureChain(state.eth);
+      if (state.allowance != null && state.allowance >= AMOUNT) {
+        log("已经授权足够额度，无需重复授权", "warn");
+        return;
+      }
+      const data = SEL.approve + padAddr(A.LEDGER) + u256(AMOUNT);
+      log("请在钱包确认授权 500 LGNS 给 LEDGER（gasPrice " + $("gasPrice").value + " gwei）", "warn");
+      let hash;
+      try {
+        hash = await state.eth.request({
+          method: "eth_sendTransaction",
+          params: [{ from: state.me, to: A.LGNS, data, gas: "0x" + APPROVE_GAS.toString(16), gasPrice: "0x" + gasWei.toString(16), type: "0x0" }]
+        });
+      } catch (err) {
+        if (isUserReject(err)) throw err;
+        log("钱包不接受页面的 gas 参数，授权改用钱包默认设置重发；请在确认页检查。", "warn");
+        hash = await state.eth.request({ method: "eth_sendTransaction", params: [{ from: state.me, to: A.LGNS, data }] });
+      }
+      log("授权交易已广播：" + hash, "ok");
+      const rc = await waitReceipt(hash, 120000);
+      if (rc && rc.status === "0x1") log("授权成功 ✓", "ok");
+      else if (rc) log("授权交易回滚（status " + rc.status + "）", "bad");
+      else log("120 秒内未拿到授权回执；请到钱包/浏览器查看交易状态。", "warn");
+    } catch (err) {
+      if (isUserReject(err)) log("你在钱包中取消了授权", "warn");
+      else log("授权失败：" + friendlyError(err), "bad");
+      toast(isUserReject(err) ? "已取消授权" : "授权失败", isUserReject(err) ? "warn" : "bad");
+    } finally {
+      state.busy = false;
+      state.busyKind = "";
+      await refreshAll();
+      render();
+    }
+  }
+
+  async function doBurn(kind) {
+    if (state.busy) return;
+    if (!state.me || !state.eth) {
+      log("请先连接钱包", "warn");
+      return;
+    }
+    // 手动/自动一旦开始发送，就停止任何自动重试，避免重复弹钱包。
+    state.armed = false;
+    state.windowFailSince = null;
+    state.busy = true;
+    state.busyKind = "burn";
+    render();
+    try {
+      await ensureChain(state.eth);
+      const gasWei = selectedGasWei();
+      if (gasWei == null) throw new Error("gasPrice 无效");
+      const e = eligibility();
+      if (!e.readyNoSim) throw new Error("资格未满足：" + missingText(e));
+      const fresh = await simulateBurn(state.me);
+      state.sim = fresh;
+      if (!fresh.ok) {
+        log("链上模拟未通过：" + fresh.error, "bad");
+        toast("链上模拟未通过", "bad");
+        return;
+      }
+      const data = SEL.burnForPower + u256(AMOUNT);
+      const gasHex = "0x" + GAS_LIMIT.toString(16);
+      const gasPriceHex = "0x" + gasWei.toString(16);
+      const primary = { from: state.me, to: A.LEDGER, data, gas: gasHex, gasPrice: gasPriceHex, type: "0x0" };
+      const fallback = { from: state.me, to: A.LEDGER, data };
+      log((kind === "auto" ? "自动触发：" : "") + "请在钱包确认燃烧 500 LGNS（gasPrice " + $("gasPrice").value + " gwei，gasLimit 450,000）", "warn");
+      let hash;
+      try {
+        hash = await state.eth.request({ method: "eth_sendTransaction", params: [primary] });
+      } catch (err) {
+        if (isUserReject(err)) throw err;
+        log("钱包不接受页面的 gas 参数，退回钱包默认设置重发；请在确认页检查 gasPrice 与 gasLimit。", "warn");
+        hash = await state.eth.request({ method: "eth_sendTransaction", params: [fallback] });
+      }
+      log("燃烧交易已广播：" + hash, "ok");
+      const rc = await waitReceipt(hash, 120000);
+      if (rc && rc.status === "0x1") {
+        let fee = null;
+        try { fee = hexBig(rc.gasUsed) * hexBig(rc.effectiveGasPrice || rc.gasPrice || gasPriceHex); } catch (_) {}
+        log("🎉 抢到了！区块 " + parseInt(rc.blockNumber, 16) + "，gasUsed " + rc.gasUsed + "，实际 gas 费 " + fmtDai(fee), "ok");
+        state.lastSuccessHash = hash;
+        showWin(rc, hash);
+      } else if (rc) {
+        let fee = null;
+        try { fee = hexBig(rc.gasUsed) * hexBig(rc.effectiveGasPrice || rc.gasPrice || gasPriceHex); } catch (_) {}
+        log("交易已上链但回滚（status " + rc.status + "）；gas 已消耗：" + fmtDai(fee), "bad");
+        toast("交易回滚，gas 已消耗", "bad");
+      } else {
+        log("120 秒内未拿到回执：交易可能仍在 pending。不要连续重复发送；请在钱包中取消/加速，并到浏览器查交易状态。", "warn");
+        toast("交易仍 pending，请查看钱包", "warn");
+      }
+    } catch (err) {
+      if (isUserReject(err)) log("你在钱包中取消了燃烧交易", "warn");
+      else log("燃烧失败：" + friendlyError(err), "bad");
+      toast(isUserReject(err) ? "已取消燃烧" : "燃烧失败", isUserReject(err) ? "warn" : "bad");
+    } finally {
+      state.busy = false;
+      state.busyKind = "";
+      await refreshAll();
+      render();
+    }
+  }
+
+  function arm() {
+    if (state.armed || state.busy) return;
+    if (!state.me || !state.eth) {
+      log("请先连接钱包", "warn");
+      return;
+    }
+    const e = eligibility();
+    if (!e.okChain) {
+      log("请先在钱包切到 Anubis 网络（chainId 6714）", "bad");
+      return;
+    }
+    if (!e.readyNoSim) {
+      log("还不能开启自动：" + missingText(e), "bad");
+      return;
+    }
+    state.armed = true;
+    state.windowFailSince = null;
+    log("已开启自动弹钱包：钱包会在窗口开放、链上模拟通过时自动弹出（约 11:59:00 后 1 秒内），仍需你在钱包里确认。没有托管节点/中继，不能保证秒抢。", "ok");
+    render();
+  }
+
+  function disarm(reason) {
+    if (!state.armed) return;
+    state.armed = false;
+    state.windowFailSince = null;
+    log(reason || "已停止自动弹钱包", "warn");
+    render();
+  }
+
+  async function maybeAuto() {
+    if (!state.armed || state.busy) return;
+    const e = eligibility();
+    if (!e.readyNoSim) {
+      disarm("自动已停止：资格/资金/参数发生变化（" + missingText(e) + "）");
+      return;
+    }
+    if (!e.okSim) {
+      if (state.phase === "open") {
+        if (!state.windowFailSince) state.windowFailSince = Date.now();
+        else if (Date.now() - state.windowFailSince > 20000) {
+          disarm("窗口期 20 秒内链上模拟仍未通过（可能已抢完或条件变化），自动已停止");
+        }
+      } else {
+        state.windowFailSince = null;
+      }
+      return;
+    }
+    state.windowFailSince = null;
+    state.armed = false;
+    log("链上模拟通过，自动触发钱包确认。", "ok");
+    await doBurn("auto");
+  }
+
+  // 窗口附近的快速通道：只做一次 eth_call 模拟，不等待整轮钱包状态刷新。
+  // 仍然只在链上模拟通过（窗口真正开放）后才弹钱包，不会提前发出会导致回滚的交易。
+  async function fastAutoTick() {
+    if (!state.armed || state.busy || state.fastChecking || !state.me) return;
+    const now = Date.now();
+    const targetMs = state.targetLocalTs != null ? state.targetLocalTs * 1000 : 0;
+    if (state.phase !== "open" && (!targetMs || now < targetMs - 20000)) return;
+    state.fastChecking = true;
+    try {
+      const sim = await simulateBurn(state.me);
+      state.sim = sim;
+      if (!sim.ok) return;
+      const e = eligibility();
+      if (!state.armed || state.busy || !e.readyNoSim) return;
+      state.armed = false;
+      state.windowFailSince = null;
+      log("链上模拟通过（快速通道），自动触发钱包确认。", "ok");
+      await doBurn("auto");
+    } catch (_) {
+      // 让主循环重试和刷新状态
+    } finally {
+      state.fastChecking = false;
+    }
+  }
+
+  // --------------------------------------------------------------------- loop
+  let loopTimer = null;
+  async function loop() {
+    if (state.looping) {
+      loopTimer = setTimeout(loop, 500);
+      return;
+    }
+    state.looping = true;
+    try {
+      await refreshAll();
+      await maybeAuto();
+    } catch (e) {
+      const now = Date.now();
+      if (now - state.lastLoopErrAt > 10000) {
+        state.lastLoopErrAt = now;
+        log("刷新失败：" + friendlyError(e), "bad");
+      }
+    } finally {
+      state.looping = false;
+    }
+    const nowMs = Date.now();
+    const near = state.phase === "open" || (state.targetLocalTs != null && state.targetLocalTs * 1000 - nowMs <= 15000);
+    let delay = 2500;
+    if (state.armed && near) delay = 500;
+    else if (state.armed) delay = 1500;
+    else if (near) delay = 900;
+    loopTimer = setTimeout(loop, delay);
+  }
+
+  // --------------------------------------------------------------------- boot
+  function boot() {
+    log("页面就绪。直接模式只由你的钱包签名；不会经过托管节点或中继。");
+    render();
+
+    $("btnConnect").addEventListener("click", connectWallet);
+    $("btnRefresh").addEventListener("click", async () => {
+      const e = eligibility();
+      log("重新检测中…");
+      await refreshAll();
+      log("检测完成：" + (state.me ? (state.sim && state.sim.ok ? "资格已就绪且链上模拟通过" : "资格状态已更新，模拟/窗口见清单") : "尚未连接钱包"), "ok");
+    });
+    $("btnUseGas").addEventListener("click", () => {
+      const sg = suggestedGwei();
+      if (sg == null) {
+        log("还没读到网络建议价", "warn");
+        return;
+      }
+      $("gasPrice").value = String(sg);
+      state.gasEdited = true;
+      log("已把 gasPrice 设为当前建议价 " + sg + " gwei", "ok");
+      render();
+    });
+    $("gasPrice").addEventListener("input", () => {
+      state.gasEdited = true;
+      render();
+    });
+    $("btnApprove").addEventListener("click", approve);
+    $("btnBurn").addEventListener("click", () => doBurn("manual"));
+    $("btnArm").addEventListener("click", arm);
+    $("btnStop").addEventListener("click", () => disarm());
+    $("winClose").addEventListener("click", () => $("winModal").classList.add("hidden"));
+
+    const eth = pickProvider();
+    if (eth) {
+      state.eth = eth;
+      bindProviderEvents(eth);
+      (async () => {
+        try {
+          const accounts = await eth.request({ method: "eth_accounts" });
+          if (accounts && accounts[0]) {
+            state.me = accounts[0];
+            try { state.chainId = parseInt(await eth.request({ method: "eth_chainId" }), 16); } catch (_) {}
+            log("检测到已授权钱包：" + state.me + "（如非目标账户请在钱包中切换）", "ok");
+            await refreshAll();
+          }
+        } catch (_) {}
+      })();
+    }
+
+    loop();
+    setInterval(tick, 250);
+    setInterval(fastAutoTick, 250);
+  }
+
+  document.addEventListener("DOMContentLoaded", boot);
+})();

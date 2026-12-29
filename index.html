@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0e13" />
+  <title>HELIX 直接抢烧</title>
+  <link rel="stylesheet" href="./direct.css" />
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="live-dot"></span><b>HELIX 直接抢烧</b><span class="ver">钱包直签</span></div>
+  <div class="top-right">
+    <a href="https://caoge990.github.io/helix-burn-radar/" class="mini-link" target="_blank" rel="noopener">行情看板</a>
+    <span id="addr" class="addr">未连接</span>
+  </div>
+</header>
+
+<main class="page">
+  <section class="card hero">
+    <div class="hero-head"><span>距离开放</span><span id="openState" class="pill">读取中</span></div>
+    <div id="countdown" class="countdown">--:--:--</div>
+    <div id="nextOpen" class="muted">—</div>
+    <div class="hero-foot">
+      <span id="armState" class="arm-state">未开启自动</span>
+      <span id="chainInfo" class="mono muted">—</span>
+    </div>
+  </section>
+
+  <section class="grid-4">
+    <div class="card kpi"><div class="k">长期质押</div><div id="kStake" class="v">—</div><div class="s">要求 ≥ 20,000</div></div>
+    <div class="card kpi"><div class="k">LGNS 余额</div><div id="kLgns" class="v">—</div><div class="s">每次烧 500</div></div>
+    <div class="card kpi"><div class="k">钱包 DAI</div><div id="kDai" class="v">—</div><div class="s" id="kDaiSub">原生余额</div></div>
+    <div class="card kpi"><div class="k">本周期</div><div id="kEpoch" class="v">—</div><div class="s" id="kEpochSub">每钱包 7 天一次</div></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><b>燃烧设置</b><span class="muted small">gasLimit 固定 450,000</span></div>
+    <label class="field-label" for="gasPrice">gasPrice（gwei）</label>
+    <div class="gas-row">
+      <input id="gasPrice" type="number" inputmode="decimal" min="1" step="1" placeholder="正在读取当前建议价…" autocomplete="off" />
+      <button id="btnUseGas" class="btn ghost small" type="button">改用当前建议</button>
+    </div>
+    <div class="muted small" id="gasHint">—</div>
+    <div class="cost-grid">
+      <div><span>钱包需预留</span><b id="reserve">—</b></div>
+      <div><span>预计成功实际扣费</span><b id="estCost">—</b></div>
+    </div>
+    <div class="muted small">实际扣费 = gasUsed × gasPrice，失败回滚也可能扣 gas。页面按你填的价格发 type-0 交易，不会自动抬价。</div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><b>准备清单</b><span id="checkSummary" class="mono muted">—</span></div>
+    <ul id="checklist" class="checklist"></ul>
+    <div class="btn-row">
+      <button id="btnRefresh" class="btn ghost" type="button">重新检测</button>
+      <button id="btnApprove" class="btn ghost" type="button" disabled>授权 500 LGNS 给 LEDGER</button>
+    </div>
+    <div id="approveHint" class="hint">连接钱包后会自动检查；授权是真实交易，只允许 LEDGER 拉取 500 LGNS。</div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><b>立即操作</b><span class="muted small">每笔都由你在钱包里亲手确认</span></div>
+    <button id="btnBurn" class="btn primary big" type="button" disabled>立即燃烧 500 LGNS</button>
+    <div id="burnHint" class="hint">—</div>
+    <div class="timing-note">钱包弹出时机：窗口开放、链上模拟通过时（约 11:59:00 后 1 秒内）；没有托管节点，不会提前几十秒弹出。</div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><b>出价参考</b><span class="muted small">估算，不代表成交</span></div>
+    <div class="table-wrap">
+      <table class="fee-table">
+        <thead><tr><th>gasPrice</th><th>钱包需预留</th><th>预计成功扣费</th></tr></thead>
+        <tbody id="feeRows"></tbody>
+      </table>
+    </div>
+    <div class="muted small" id="feeNote">按 gasLimit 450,000、成功约 300,000 gas 估算；以钱包确认页和链上回执为准。</div>
+  </section>
+
+  <details class="card log-card">
+    <summary>过程记录（出问题时可截图）</summary>
+    <div id="log" class="log"></div>
+  </details>
+
+  <p class="foot">
+    非官方自建工具 · 不收集私钥或助记词 · 链上操作不可逆。直接模式不修改钱包委托；燃烧 500 LGNS 会永久销毁。
+  </p>
+</main>
+
+<div class="dock">
+  <button id="btnConnect" class="btn ghost" type="button">连接钱包</button>
+  <button id="btnStop" class="btn red hidden" type="button">停止</button>
+  <button id="btnArm" class="btn" type="button" disabled>开启自动弹钱包</button>
+</div>
+
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+<div id="winModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="winTitle">
+  <div class="modal-box">
+    <div class="win-icon">✓</div>
+    <h3 id="winTitle">抢到了</h3>
+    <div class="muted">已燃烧 500 LGNS</div>
+    <dl class="modal-kv">
+      <dt>区块</dt><dd id="winBlock">—</dd>
+      <dt>实际 gas 费</dt><dd id="winFee">—</dd>
+      <dt>交易哈希</dt><dd id="winHash" class="mono">—</dd>
+    </dl>
+    <div class="modal-actions">
+      <a id="winLink" class="btn ghost" target="_blank" rel="noopener">链上查看</a>
+      <button id="winClose" class="btn primary" type="button">知道了</button>
+    </div>
+  </div>
+</div>
+
+<script src="./direct.js"></script>
+</body>
+</html>

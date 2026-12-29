@@ -1,0 +1,48 @@
+# HELIX 直接抢烧
+
+Anubis Chain（chainId 6714）上 HELIX 的直接燃烧单页：连接浏览器钱包，直接调用 `LEDGER.burnForPower(500e9)` 燃烧 500 LGNS。
+
+- 线上地址：**https://caoge990.github.io/helix-direct-burn/**
+- 行情看板：**https://caoge990.github.io/helix-burn-radar/**
+- 本仓库是**纯静态站点**：GitHub Pages 只托管 `index.html`、`direct.css`、`direct.js`，没有后端、数据库或 operator 私钥。
+- 页面不含任何私钥或助记词；所有授权与燃烧交易都必须由用户在自己的浏览器钱包中确认。
+
+## 功能
+
+- 11:59:00（UTC+8）窗口倒计时，显示链上时钟校准
+- 资格检查：长期质押 ≥ 20,000、本周期未烧、LGNS ≥ 500、已授权 LEDGER ≥ 500、DAI 足够按所选 gasPrice 预留
+- 自定义 gasPrice（gwei），默认取 RPC `eth_gasPrice`；gasLimit 450,000
+- 授权 500 LGNS 给 LEDGER、立即燃烧 500 LGNS
+- 「开启自动弹钱包」：在窗口开放且链上 `eth_call` 模拟通过时自动弹出钱包交易请求；用户仍需在钱包确认
+- 费用参考表、过程记录、成功弹窗与浏览器链接
+
+## 重要说明
+
+- **不是官方工具**，与 AWAKE HELIX 无关。
+- 500 LGNS 燃烧不可逆。
+- 直接模式不使用 EIP-7702 委托、operator 或离线签名包。
+- 本页没有托管节点/中继：钱包只在窗口开放、链上模拟通过时弹出（约 11:59:00 后 1 秒内），不会提前几十秒弹出。自动模式需要页面保持前台打开，且打开它的设备不能睡眠；关闭页面或设备休眠后自动模式停止。
+- 页面只在浏览器内读取公共 Anubis RPC 并调用钱包签名；如果交易停留在 pending，请在钱包内取消/加速，不要连续重复发送。
+- 选择低价可能抢不到；是否成交以链上回执为准。
+
+## 本地预览
+
+用任意静态文件服务器打开本目录即可，例如（需要本机已有 Python）：
+
+```powershell
+cd E:\deepseekfiles\helix-direct-burn
+python -m http.server 8799
+```
+
+然后打开 `http://127.0.0.1:8799/`。本仓库没有 Node 服务器脚本；也可以直接用浏览器打开 `index.html`（但部分钱包扩展需要允许访问本地文件，推荐用本地 HTTP 服务器）。
+
+## 部署
+
+推送到 `main` 或手动运行 GitHub Actions 工作流 `Deploy HELIX Direct Burn to GitHub Pages` 即可。工作流只把三个静态文件复制到 `dist/` 并部署到 GitHub Pages。
+
+原始来源：`E:\deepseekfiles\awake-helix-platform\public\direct.*`（本地管理平台中的同一页面；本地版也继续可用）。
+
+部署维护：
+
+- 修改页面时同时更新本仓库与 `awake-helix-platform/public/direct.*`，保持两边一致。
+- 本仓库不需要任何 .env、数据库、私钥或 operator 配置。

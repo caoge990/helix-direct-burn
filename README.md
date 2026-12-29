@@ -10,7 +10,8 @@ Anubis Chain（chainId 6714）上 HELIX 的直接燃烧单页：连接浏览器�
 ## 功能
 
 - 11:59:00（UTC+8）窗口倒计时，显示链上时钟校准
-- 资格检查：长期质押 ≥ 20,000、本周期未烧、LGNS ≥ 500、已授权 LEDGER ≥ 500、DAI 足够按所选 gasPrice 预留
+- 资格检查：长期质押 ≥ 20,000、距离上次燃烧已满链上冷却间隔、LGNS ≥ 500、已授权 LEDGER ≥ 500、DAI 足够按所选 gasPrice 预留
+- 冷却规则从链上读取，不再写死 7 天：GATE.BURN_INTERVAL_EPOCHS() 在 2026-12-29 实测为 **4**（每 4 个 epoch ≈ 4 周才能再烧一次）。页面会显示每个钱包的下次可烧 epoch 与日期（`CLOCK.epochStart(nextEpoch) + 11:59:00 UTC+8`）；冷却中会禁用授权以外的燃烧/自动按钮。
 - 自定义 gasPrice（gwei），默认取 RPC `eth_gasPrice`；gasLimit 450,000
 - 授权 500 LGNS 给 LEDGER、立即燃烧 500 LGNS
 - 「开启自动弹钱包」：在窗口开放且链上 `eth_call` 模拟通过时自动弹出钱包交易请求；用户仍需在钱包确认

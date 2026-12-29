@@ -31,7 +31,7 @@
     <div class="card kpi"><div class="k">长期质押</div><div id="kStake" class="v">—</div><div class="s">要求 ≥ 20,000</div></div>
     <div class="card kpi"><div class="k">LGNS 余额</div><div id="kLgns" class="v">—</div><div class="s">每次烧 500</div></div>
     <div class="card kpi"><div class="k">钱包 DAI</div><div id="kDai" class="v">—</div><div class="s" id="kDaiSub">原生余额</div></div>
-    <div class="card kpi"><div class="k">本周期</div><div id="kEpoch" class="v">—</div><div class="s" id="kEpochSub">每钱包 7 天一次</div></div>
+    <div class="card kpi"><div class="k">可烧资格</div><div id="kEpoch" class="v">—</div><div class="s" id="kEpochSub">按链上间隔读取</div></div>
   </section>
 
   <section class="card">
@@ -83,7 +83,7 @@
   </details>
 
   <p class="foot">
-    非官方自建工具 · 不收集私钥或助记词 · 链上操作不可逆。直接模式不修改钱包委托；燃烧 500 LGNS 会永久销毁。
+    每钱包冷却间隔读取链上 GATE.BURN_INTERVAL_EPOCHS（当前为 4 个 epoch，约 4 周一次）· 非官方自建工具 · 不收集私钥或助记词 · 链上操作不可逆。直接模式不修改钱包委托；燃烧 500 LGNS 会永久销毁。
   </p>
 </main>
 

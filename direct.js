@@ -20,8 +20,10 @@
     allowance: "0xdd62ed3e",
     stakeOf: "0x42623360",
     burnEpochOf: "0x99e02c2d",
+    burnIntervalEpochs: "0x29e55d58",
     currentDay: "0x5c9302c9",
-    currentEpoch: "0x76671808"
+    currentEpoch: "0x76671808",
+    epochStart: "0xaa9354a3"
   };
   const AMOUNT = 500n * 10n ** 9n; // LGNS has 9 decimals
   const STAKE_MIN = 20000n * 10n ** 9n;
@@ -59,6 +61,11 @@
     lgns: null,
     allowance: null,
     burnEpoch: null,
+    intervalEpochs: 4,
+    nextEligibleEpoch: null,
+    nextEligibleChainTs: null,
+    nextEligibleLocalTs: null,
+    cooldown: false,
     dai: null,
     sim: null,
     armed: false,
@@ -246,11 +253,12 @@
 
   // --------------------------------------------------------------- chain state
   async function readBase() {
-    const [block, gpHex, epochHex, dayHex] = await Promise.all([
+    const [block, gpHex, epochHex, dayHex, intervalHex] = await Promise.all([
       rpc("eth_getBlockByNumber", ["latest", false]),
       rpc("eth_gasPrice", []),
       ethCall(A.CLOCK, SEL.currentEpoch),
-      ethCall(A.CLOCK, SEL.currentDay)
+      ethCall(A.CLOCK, SEL.currentDay),
+      ethCall(A.GATE, SEL.burnIntervalEpochs).catch(() => null)
     ]);
     const blockTs = Number(hexBig(block.timestamp));
     const now = Math.floor(Date.now() / 1000);
@@ -260,6 +268,10 @@
     state.epoch = Number(hexBig(epochHex));
     state.day = Number(hexBig(dayHex));
     state.netGasWei = hexBig(gpHex);
+    if (intervalHex != null) {
+      const n = Number(hexBig(intervalHex));
+      if (Number.isFinite(n) && n > 0) state.intervalEpochs = n;
+    }
 
     const chainNow = now - state.skew;
     const dayStart = Math.floor((chainNow + 28800) / 86400) * 86400 - 28800;
@@ -285,6 +297,10 @@
       state.burnEpoch = null;
       state.dai = null;
       state.sim = null;
+      state.cooldown = false;
+      state.nextEligibleEpoch = null;
+      state.nextEligibleChainTs = null;
+      state.nextEligibleLocalTs = null;
       return;
     }
     const me = state.me;
@@ -302,6 +318,34 @@
     state.burnEpoch = Number(hexBig(burnEpochHex));
     state.dai = hexBig(daiHex);
     state.sim = await simulateBurn(me);
+
+    const interval = Number.isFinite(state.intervalEpochs) && state.intervalEpochs > 0 ? state.intervalEpochs : 4;
+    if (state.epoch != null) {
+      const nextEp = state.burnEpoch === 0 ? state.epoch : state.burnEpoch + interval;
+      state.nextEligibleEpoch = nextEp;
+      state.cooldown = nextEp > state.epoch;
+      if (state.cooldown) {
+        let esTs = null;
+        try {
+          esTs = Number(hexBig(await ethCall(A.CLOCK, SEL.epochStart + u256(nextEp))));
+        } catch (_) {}
+        if (esTs && esTs > 0) {
+          state.nextEligibleChainTs = esTs + OPEN_SEC;
+          state.nextEligibleLocalTs = state.nextEligibleChainTs + state.skew;
+        } else {
+          state.nextEligibleChainTs = null;
+          state.nextEligibleLocalTs = null;
+        }
+      } else {
+        state.nextEligibleChainTs = null;
+        state.nextEligibleLocalTs = null;
+      }
+    } else {
+      state.cooldown = false;
+      state.nextEligibleEpoch = null;
+      state.nextEligibleChainTs = null;
+      state.nextEligibleLocalTs = null;
+    }
   }
 
   async function refreshAll() {
@@ -448,16 +492,19 @@
   function eligibility() {
     const gas = selectedGasWei();
     const reserve = gas != null ? GAS_LIMIT * gas : null;
-    const burned = state.burnEpoch != null && state.burnEpoch !== 0 && state.epoch != null && state.burnEpoch >= state.epoch;
+    const interval = Number.isFinite(state.intervalEpochs) && state.intervalEpochs > 0 ? state.intervalEpochs : 4;
+    // GATE.BURN_INTERVAL_EPOCHS：2026-12-29 实测为 4，即每 4 个 epoch（4 周）才能再次燃烧。
+    // 旧规则 burnEpoch >= currentEpoch 仅能判断"本 epoch 烧过"，已不足以判断冷却是否结束。
+    const cooled = state.burnEpoch != null && state.burnEpoch !== 0 && state.epoch != null && (state.epoch - state.burnEpoch) < interval;
     const okChain = !!state.me && state.chainId === CHAIN_ID;
     const okStake = state.stake != null && state.stake >= STAKE_MIN;
     const okLgns = state.lgns != null && state.lgns >= AMOUNT;
     const okAlw = state.allowance != null && state.allowance >= AMOUNT;
-    const okEpoch = state.burnEpoch != null && state.epoch != null && !burned;
+    const okEpoch = state.burnEpoch != null && state.epoch != null && !cooled;
     const okDai = state.dai != null && reserve != null && state.dai >= reserve;
     const okSim = !!state.sim && state.sim.ok;
     const readyNoSim = !!state.me && okChain && okStake && okLgns && okAlw && okEpoch && okDai && gas != null;
-    return { gas, reserve, burned, okChain, okStake, okLgns, okAlw, okEpoch, okDai, okSim, readyNoSim, readyToBurn: readyNoSim && okSim };
+    return { gas, reserve, cooled, interval, okChain, okStake, okLgns, okAlw, okEpoch, okDai, okSim, readyNoSim, readyToBurn: readyNoSim && okSim };
   }
 
   function missingText(e) {
@@ -467,7 +514,7 @@
     if (state.me && !e.okStake) arr.push("长期质押不足 20,000");
     if (state.me && !e.okLgns) arr.push("LGNS 不足 500");
     if (state.me && !e.okAlw) arr.push("尚未授权 500 LGNS 给 LEDGER");
-    if (state.me && !e.okEpoch) arr.push("本周期已烧过");
+    if (state.me && !e.okEpoch) arr.push("冷却期未结束" + (state.nextEligibleEpoch != null ? "（下次 E" + state.nextEligibleEpoch + "）" : ""));
     if (state.me && !e.okDai) arr.push("DAI 不足预留" + (e.reserve != null ? "（" + fmtDai(e.reserve) + "）" : "（gasPrice 无效）"));
     if (e.gas == null) arr.push("gasPrice 无效");
     return arr.join("、") || "条件未满足";
@@ -484,9 +531,13 @@
     const e = eligibility();
     const gasWei = e.gas;
     const reserve = e.reserve;
+    const cooled = !!state.me && e.cooled;
 
     // Hero
-    if (state.phase === "before") {
+    if (cooled) {
+      $("openState").textContent = "冷却中";
+      $("openState").className = "pill warn";
+    } else if (state.phase === "before") {
       $("openState").textContent = "等待开放";
       $("openState").className = "pill";
     } else if (state.phase === "open") {
@@ -500,7 +551,10 @@
       $("openState").className = "pill";
     }
 
-    if (state.phase === "open") {
+    if (cooled) {
+      $("nextOpen").textContent = "冷却到 E" + (state.nextEligibleEpoch == null ? "—" : state.nextEligibleEpoch) +
+        "；下次可烧 " + (state.nextEligibleChainTs != null ? fmtBj(state.nextEligibleChainTs) : "等待链上 epoch 时间") + "（UTC+8）";
+    } else if (state.phase === "open") {
       $("nextOpen").textContent = "本窗口开放中（以链上模拟通过为准）";
     } else if (state.targetChainTs != null) {
       $("nextOpen").textContent = "下次开放 " + fmtBj(state.targetChainTs) + "（UTC+8）";
@@ -525,8 +579,8 @@
     $("kLgns").textContent = state.lgns == null ? "—" : fmtLgns(state.lgns);
     $("kDai").textContent = state.dai == null ? "—" : fmtDai(state.dai);
     $("kDaiSub").textContent = reserve != null ? "需预留 " + fmtDai(reserve) : "原生余额";
-    $("kEpoch").textContent = state.burnEpoch == null ? "—" : (e.burned ? "已烧" : "未烧");
-    $("kEpochSub").textContent = state.burnEpoch == null ? "每钱包 7 天一次" : "burnEpoch " + state.burnEpoch + " / 当前 " + (state.epoch == null ? "—" : state.epoch);
+    $("kEpoch").textContent = state.burnEpoch == null ? "—" : (e.cooled ? "冷却中" : "可烧");
+    $("kEpochSub").textContent = state.burnEpoch == null ? "按链上间隔读取" : "burnEpoch " + state.burnEpoch + " · 每 " + e.interval + " 个 epoch 一次";
 
     // Gas cost display
     const sg = suggestedGwei();
@@ -556,13 +610,21 @@
     }
     if (!state.me) {
       parts.push(chk("warn", "长期质押 ≥ 20,000", "连接后自动读取"));
-      parts.push(chk("warn", "本周期未燃烧", "连接后自动读取"));
+      parts.push(chk("warn", "冷却期已过（可烧资格）", "连接后自动读取"));
       parts.push(chk("warn", "LGNS 余额 ≥ 500", "连接后自动读取"));
       parts.push(chk("warn", "已授权 LEDGER ≥ 500 LGNS", "连接后自动读取"));
       parts.push(chk("warn", "钱包 DAI 足够预留", "连接后按所选 gasPrice 检查"));
     } else {
       addPrep(e.okStake, "长期质押 ≥ 20,000", "当前 " + fmtLgns(state.stake) + " / 需要 ≥ 20,000");
-      addPrep(e.okEpoch, "本周期未燃烧", "burnEpoch " + (state.burnEpoch == null ? "—" : state.burnEpoch) + " / 当前 epoch " + (state.epoch == null ? "—" : state.epoch) + "（每 7 天一次）");
+      const cdLabel = e.cooled ? "冷却期未结束" : "冷却期已过（可烧资格）";
+      let cdDetail = "burnEpoch " + (state.burnEpoch == null ? "—" : state.burnEpoch) +
+        " / 当前 E" + (state.epoch == null ? "—" : state.epoch) +
+        "；每 " + e.interval + " 个 epoch 可烧一次";
+      if (e.cooled) {
+        cdDetail += "，下次 E" + (state.nextEligibleEpoch == null ? "—" : state.nextEligibleEpoch) +
+          (state.nextEligibleChainTs != null ? "（" + fmtBj(state.nextEligibleChainTs) + "）" : "");
+      }
+      addPrep(e.okEpoch, cdLabel, cdDetail);
       addPrep(e.okLgns, "LGNS 余额 ≥ 500", "当前 " + fmtLgns(state.lgns) + " / 需要 ≥ 500");
       addPrep(e.okAlw, "已授权 LEDGER ≥ 500 LGNS", "allowance " + fmtLgns(state.allowance) + " / 需要 ≥ 500");
       addPrep(e.okDai, "钱包 DAI 足够预留", "当前 " + fmtDai(state.dai) + " / 需预留 " + (reserve == null ? "—（gasPrice 无效）" : fmtDai(reserve)));
@@ -592,7 +654,7 @@
     }
     parts.push(chk(simKind, simLabel, simDetail));
     $("checklist").innerHTML = parts.join("");
-    $("checkSummary").textContent = prepOk + "/7 资格 · " + (!state.me ? "未连接" : (state.sim && state.sim.ok ? "可烧" : (state.phase === "open" ? "窗口期" : "等待窗口")));
+    $("checkSummary").textContent = prepOk + "/7 资格 · " + (!state.me ? "未连接" : (e.cooled ? "冷却中" : (state.sim && state.sim.ok ? "可烧" : (state.phase === "open" ? "窗口期" : "等待窗口"))));
 
     // Approve button
     const approved = state.me && state.allowance != null && state.allowance >= AMOUNT;
@@ -616,6 +678,12 @@
     } else if (!e.okChain) {
       hintText = "请先在钱包切到 Anubis 网络（chainId 6714），再点「连接钱包」确认。";
       hintCls += " bad";
+    } else if (e.cooled) {
+      hintText = "按链上新规则，每 " + e.interval + " 个 epoch 才能再次燃烧：本钱包 burnEpoch " + state.burnEpoch +
+        "，当前 E" + state.epoch + "，冷却到 E" + (state.nextEligibleEpoch == null ? "—" : state.nextEligibleEpoch) +
+        "；下次可烧 " + (state.nextEligibleChainTs != null ? fmtBj(state.nextEligibleChainTs) : "等待链上 epoch 时间") +
+        "（UTC+8）。当前不能开启自动弹钱包，也不能发送燃烧交易。";
+      hintCls += " warn";
     } else if (!e.readyNoSim) {
       hintText = "还差：" + missingText(e);
       hintCls += " warn";
@@ -661,11 +729,13 @@
   function tick() {
     const el = $("countdown");
     if (!el) return;
+    const cooled = !!state.me && state.cooldown && state.nextEligibleLocalTs != null;
+    const targetLocal = cooled ? state.nextEligibleLocalTs : state.targetLocalTs;
     let sec = null;
-    if (state.targetLocalTs != null) sec = Math.max(0, state.targetLocalTs - Math.floor(Date.now() / 1000));
-    if (state.phase === "open") sec = 0;
+    if (targetLocal != null) sec = Math.max(0, targetLocal - Math.floor(Date.now() / 1000));
+    if (!cooled && state.phase === "open") sec = 0;
     el.textContent = sec == null ? "--:--:--" : fmtCountdown(sec);
-    el.classList.toggle("near", state.phase === "before" && sec != null && sec <= 60);
+    el.classList.toggle("near", sec != null && sec <= 60 && (cooled || state.phase === "before"));
   }
 
   // ------------------------------------------------------------------- actions

@@ -34,6 +34,8 @@
   const GRACE_SEC = 300;
   const PRESET_GWEI = [12, 30, 60, 120, 300, 1000];
   const RPC_TIMEOUT_MS = 7000;
+  const STATUS_KEY = "helixDirectLastTxStatus_v1";
+  const WALLET_WAIT_NOTICE_MS = 30000;
 
   const $ = (id) => document.getElementById(id);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -78,7 +80,9 @@
     lastLoopErrAt: 0,
     gasInit: false,
     gasEdited: false,
-    lastSuccessHash: null
+    lastSuccessHash: null,
+    walletPromptTimer: null,
+    txStatus: null
   };
 
   // --------------------------------------------------------------------- utils
@@ -102,6 +106,116 @@
     t.className = "toast" + (cls ? " " + cls : "");
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => t.classList.add("hidden"), 5000);
+  }
+
+  function shortHash(h) {
+    return h ? h.slice(0, 10) + "…" + h.slice(-8) : "";
+  }
+
+  function clearWalletWaitNotice() {
+    if (state.walletPromptTimer) {
+      clearTimeout(state.walletPromptTimer);
+      state.walletPromptTimer = null;
+    }
+  }
+
+  function renderTxStatus() {
+    const el = $("txStatus");
+    if (!el) return;
+    const s = state.txStatus;
+    if (!s) {
+      el.classList.add("hidden");
+      return;
+    }
+    el.className = "tx-status " + (s.kind || "info");
+    $("txStatusIcon").textContent = s.kind === "ok" ? "✓" : s.kind === "bad" ? "✕" : s.kind === "warn" ? "?" : "…";
+    $("txStatusTitle").textContent = s.title || "";
+    $("txStatusText").textContent = s.text || "";
+    const when = s.at ? new Date(s.at).toLocaleString("zh-CN", { hour12: false }) : "";
+    $("txStatusMeta").textContent = [when, s.hash ? "交易哈希 " + s.hash : ""].filter(Boolean).join(" · ");
+    el.classList.remove("hidden");
+  }
+
+  function setTxStatus(kind, title, text, hash, opts) {
+    const o = opts || {};
+    state.txStatus = {
+      kind: kind || "info",
+      title: title || "",
+      text: text || "",
+      hash: hash || "",
+      at: Date.now(),
+      pending: !!o.pending
+    };
+    renderTxStatus();
+    if (o.persist !== false) {
+      try { localStorage.setItem(STATUS_KEY, JSON.stringify(state.txStatus)); } catch (_) {}
+    }
+  }
+
+  function showResult(kind, title, message, opts) {
+    const o = opts || {};
+    const k = kind || "info";
+    $("resultBox").className = "modal-box result-box " + k;
+    const icon = $("resultIcon");
+    icon.className = "win-icon " + k;
+    icon.textContent = k === "ok" ? "✓" : k === "bad" ? "✕" : k === "warn" ? "?" : "i";
+    $("resultTitle").textContent = title || "";
+    $("resultMsg").textContent = message || "";
+    const hasHash = !!o.hash;
+    $("resultKv").classList.toggle("hidden", !hasHash);
+    if (hasHash) {
+      $("resultHash").textContent = o.hash;
+      $("resultLink").href = A.EXPLORER + "/tx/" + o.hash;
+      $("resultLink").classList.remove("hidden");
+    } else {
+      $("resultLink").classList.add("hidden");
+    }
+    $("resultModal").classList.remove("hidden");
+  }
+
+  function startWalletWaitNotice(kind) {
+    clearWalletWaitNotice();
+    state.walletPromptTimer = setTimeout(() => {
+      state.walletPromptTimer = null;
+      if (!state.busy || state.busyKind !== kind) return;
+      const msg = "钱包在 30 秒内没有返回交易结果。页面无法判断是尚未发出、已经发出但未返回，还是钱包界面卡住。\n\n请到钱包的交易记录里核对；在确认没有待确认/已广播记录前，不要重复发送。";
+      log("等待钱包返回结果超过 30 秒，页面仍没有拿到交易哈希。", "warn");
+      setTxStatus("warn", "等待钱包结果超时，状态未知", msg, "", {});
+      showResult("warn", "钱包没有返回结果", msg + "\n\n如果钱包里始终没有这笔交易，可以在核对钱包交易记录后刷新本页面重新开始。", {});
+    }, WALLET_WAIT_NOTICE_MS);
+  }
+
+  function loadLastTxStatus() {
+    try {
+      const raw = localStorage.getItem(STATUS_KEY);
+      if (!raw) return;
+      const s = JSON.parse(raw);
+      if (!s || !s.at || Date.now() - s.at > 7 * 24 * 3600 * 1000) return;
+      if (s.pending) {
+        s.title = "上次交易结果未确认";
+        s.text = s.hash
+          ? "页面上次最后记录：钱包已返回交易哈希，但页面没有等到最终回执。请用钱包或链上浏览器核对这笔交易。"
+          : "页面上次在等待钱包返回结果，没有留下交易哈希。请在钱包交易记录中核对当时是否发出了燃烧交易。";
+        s.kind = "warn";
+        s.pending = false;
+      } else if (!String(s.title || "").startsWith("上次")) {
+        s.title = "上次：" + s.title;
+      }
+      state.txStatus = s;
+      renderTxStatus();
+    } catch (_) {}
+  }
+
+  async function waitHashVisible(hash, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        const tx = await rpc("eth_getTransactionByHash", [hash]);
+        if (tx) return true;
+      } catch (_) {}
+      await sleep(500);
+    }
+    return false;
   }
 
   function fmtLgns(wei) {
@@ -729,6 +843,13 @@
   function tick() {
     const el = $("countdown");
     if (!el) return;
+    if (state.phase === "open" && !state.cooldown) {
+      el.textContent = state.busyKind === "burn" ? "等待结果" : "窗口开放中";
+      el.classList.add("open-label");
+      el.classList.remove("near");
+      return;
+    }
+    el.classList.remove("open-label");
     const cooled = !!state.me && state.cooldown && state.nextEligibleLocalTs != null;
     const targetLocal = cooled ? state.nextEligibleLocalTs : state.targetLocalTs;
     let sec = null;
@@ -744,11 +865,14 @@
     try {
       fee = hexBig(rc.gasUsed) * hexBig(rc.effectiveGasPrice || rc.gasPrice || "0x0");
     } catch (_) {}
-    $("winBlock").textContent = rc && rc.blockNumber ? parseInt(rc.blockNumber, 16).toLocaleString("zh-CN") : "—";
+    const blockText = rc && rc.blockNumber ? parseInt(rc.blockNumber, 16).toLocaleString("zh-CN") : "—";
+    $("winBlock").textContent = blockText;
     $("winFee").textContent = fee == null ? "—" : fmtDai(fee);
     $("winHash").textContent = hash || "—";
     const link = A.EXPLORER + "/tx/" + hash;
     $("winLink").href = link;
+    $("resultModal").classList.add("hidden");
+    setTxStatus("ok", "抢到了：已上链成功", "500 LGNS 燃烧交易已成功上链。区块 " + blockText + "，实际 gas 费 " + (fee == null ? "—" : fmtDai(fee)) + "。", hash, {});
     $("winModal").classList.remove("hidden");
   }
 
@@ -814,6 +938,10 @@
     state.windowFailSince = null;
     state.busy = true;
     state.busyKind = "burn";
+    clearWalletWaitNotice();
+    setTxStatus("info", "等待钱包确认", kind === "auto"
+      ? "已自动触发燃烧请求，请在钱包里确认 500 LGNS 的燃烧交易；页面还没有收到交易哈希。"
+      : "请在钱包里确认 500 LGNS 的燃烧交易；页面还没有收到交易哈希。", "", { pending: true });
     render();
     try {
       await ensureChain(state.eth);
@@ -826,6 +954,8 @@
       if (!fresh.ok) {
         log("链上模拟未通过：" + fresh.error, "bad");
         toast("链上模拟未通过", "bad");
+        setTxStatus("bad", "本次燃烧未发送：链上模拟未通过", "钱包没有被要求发送交易，也没有扣 gas。原因：" + fresh.error, "", {});
+        showResult("bad", "本次燃烧未发送", "链上模拟未通过，钱包没有被要求发送交易。\n\n" + fresh.error, {});
         return;
       }
       const data = SEL.burnForPower + u256(AMOUNT);
@@ -834,15 +964,28 @@
       const primary = { from: state.me, to: A.LEDGER, data, gas: gasHex, gasPrice: gasPriceHex, type: "0x0" };
       const fallback = { from: state.me, to: A.LEDGER, data };
       log((kind === "auto" ? "自动触发：" : "") + "请在钱包确认燃烧 500 LGNS（gasPrice " + $("gasPrice").value + " gwei，gasLimit 450,000）", "warn");
-      let hash;
+      let hash = null;
+      startWalletWaitNotice("burn");
       try {
         hash = await state.eth.request({ method: "eth_sendTransaction", params: [primary] });
       } catch (err) {
         if (isUserReject(err)) throw err;
+        clearWalletWaitNotice();
         log("钱包不接受页面的 gas 参数，退回钱包默认设置重发；请在确认页检查 gasPrice 与 gasLimit。", "warn");
+        setTxStatus("info", "等待钱包确认（改用钱包默认 gas 设置）", "第一个交易请求没有被钱包接受。页面已改用钱包默认设置重新发起；请在钱包里核对 gasPrice 与 gasLimit 后再确认。", "", { pending: true });
+        startWalletWaitNotice("burn");
         hash = await state.eth.request({ method: "eth_sendTransaction", params: [fallback] });
       }
-      log("燃烧交易已广播：" + hash, "ok");
+      clearWalletWaitNotice();
+      log("燃烧交易已广播（钱包已返回哈希）：" + hash, "ok");
+      setTxStatus("info", "交易已广播，等待链上确认", "钱包已返回交易哈希。页面正在等待链上回执（最多约 120 秒），请勿重复发送。", hash, { pending: true });
+      showResult("info", "交易已广播，等待确认", "钱包已返回交易哈希，页面正在等待链上回执（最多约 120 秒）。\n请勿重复发送；最终结果会在这里更新。", { hash });
+      const visible = await waitHashVisible(hash, 3000);
+      if (!visible) {
+        log("提示：公共 RPC 暂未查到这笔交易哈希；钱包虽已返回哈希，但可能尚未真正传播或节点尚未收录。继续等待回执。", "warn");
+        setTxStatus("warn", "钱包返回了哈希，但公共节点暂未查到", "交易可能尚未传播或被节点丢弃。页面会继续等待回执；请到钱包或链上浏览器核对，不要重复发送。", hash, { pending: true });
+        showResult("warn", "公共节点暂未查到这笔交易", "钱包已经返回交易哈希，但公共 RPC 目前查不到这笔交易，可能尚未真正广播或节点尚未收录。\n\n页面会继续等待回执。请到钱包或链上浏览器核对，不要重复发送。", { hash });
+      }
       const rc = await waitReceipt(hash, 120000);
       if (rc && rc.status === "0x1") {
         let fee = null;
@@ -855,15 +998,28 @@
         try { fee = hexBig(rc.gasUsed) * hexBig(rc.effectiveGasPrice || rc.gasPrice || gasPriceHex); } catch (_) {}
         log("交易已上链但回滚（status " + rc.status + "）；gas 已消耗：" + fmtDai(fee), "bad");
         toast("交易回滚，gas 已消耗", "bad");
+        setTxStatus("bad", "交易已上链但回滚", "500 LGNS 燃烧未成功；gas 已消耗 " + fmtDai(fee) + "。", hash, {});
+        showResult("bad", "交易失败：已上链但回滚", "交易已经上链，但执行失败，gas 已消耗 " + fmtDai(fee) + "。\n通常表示名额已满、窗口已过或链上条件变化。", { hash });
       } else {
-        log("120 秒内未拿到回执：交易可能仍在 pending。不要连续重复发送；请在钱包中取消/加速，并到浏览器查交易状态。", "warn");
-        toast("交易仍 pending，请查看钱包", "warn");
+        log("120 秒内未拿到回执：交易可能仍在 pending，也可能已被节点丢弃。不要连续重复发送；请在钱包中取消/加速，并在链上浏览器查交易状态。", "warn");
+        toast("交易未确认，请查看钱包", "warn");
+        setTxStatus("warn", "等待回执超时，交易状态未确认", "120 秒内没有收到链上回执。交易可能仍在排队、已被丢弃或节点未同步；请在钱包或链上浏览器核对，不要重复发送。", hash, {});
+        showResult("warn", "暂未确认（不是成功）", "120 秒内没有收到链上回执。这笔交易可能仍在排队、已被丢弃或节点未同步。\n\n请用交易哈希到钱包或链上浏览器核对，不要重复发送。", { hash });
       }
     } catch (err) {
-      if (isUserReject(err)) log("你在钱包中取消了燃烧交易", "warn");
-      else log("燃烧失败：" + friendlyError(err), "bad");
+      clearWalletWaitNotice();
+      if (isUserReject(err)) {
+        log("你在钱包中取消了燃烧交易", "warn");
+        setTxStatus("warn", "已取消，本次燃烧未发送", "你在钱包中取消了交易，没有消耗 gas，也没有燃烧 LGNS。", "", {});
+        showResult("warn", "已取消本次燃烧", "你在钱包中没有确认交易，本次没有发送，不会燃烧或扣 gas。", {});
+      } else {
+        log("燃烧失败：" + friendlyError(err), "bad");
+        setTxStatus("bad", "燃烧失败，交易未发送", "钱包/节点拒绝或发送出错，页面没有拿到交易哈希。\n" + friendlyError(err), "", {});
+        showResult("bad", "燃烧失败", "钱包/节点拒绝或发送出错，页面没有拿到交易哈希。\n\n" + friendlyError(err) + "\n\n请以钱包交易记录为准，不要重复发送。", {});
+      }
       toast(isUserReject(err) ? "已取消燃烧" : "燃烧失败", isUserReject(err) ? "warn" : "bad");
     } finally {
+      clearWalletWaitNotice();
       state.busy = false;
       state.busyKind = "";
       await refreshAll();
@@ -904,14 +1060,20 @@
     if (!state.armed || state.busy) return;
     const e = eligibility();
     if (!e.readyNoSim) {
-      disarm("自动已停止：资格/资金/参数发生变化（" + missingText(e) + "）");
+      const why = "资格/资金/参数发生变化（" + missingText(e) + "）";
+      disarm("自动已停止：" + why);
+      setTxStatus("warn", "自动已停止，本次未发射", why, "", {});
+      showResult("warn", "自动已停止", "本次未能在窗口内自动发射，原因：" + why + "。\n请检查页面状态后再决定是否重新开启。", {});
       return;
     }
     if (!e.okSim) {
       if (state.phase === "open") {
         if (!state.windowFailSince) state.windowFailSince = Date.now();
         else if (Date.now() - state.windowFailSince > 20000) {
-          disarm("窗口期 20 秒内链上模拟仍未通过（可能已抢完或条件变化），自动已停止");
+          const why = "窗口期 20 秒内链上模拟仍未通过（可能已抢完或条件变化）";
+          disarm("自动已停止：" + why);
+          setTxStatus("warn", "本次未抢到", why, "", {});
+          showResult("warn", "本次未抢到", "自动已停止：" + why + "。\n页面没有发出燃烧交易；请以链上模拟和钱包交易记录为准。", {});
         }
       } else {
         state.windowFailSince = null;
@@ -981,6 +1143,7 @@
   // --------------------------------------------------------------------- boot
   function boot() {
     log("页面就绪。直接模式只由你的钱包签名；不会经过托管节点或中继。");
+    loadLastTxStatus();
     render();
 
     $("btnConnect").addEventListener("click", connectWallet);
@@ -1010,6 +1173,11 @@
     $("btnArm").addEventListener("click", arm);
     $("btnStop").addEventListener("click", () => disarm());
     $("winClose").addEventListener("click", () => $("winModal").classList.add("hidden"));
+    $("resultClose").addEventListener("click", () => $("resultModal").classList.add("hidden"));
+    $("txStatus").addEventListener("click", () => {
+      const s = state.txStatus;
+      if (s) showResult(s.kind, s.title, s.text, { hash: s.hash });
+    });
 
     const eth = pickProvider();
     if (eth) {

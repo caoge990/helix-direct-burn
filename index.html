@@ -25,6 +25,11 @@
       <span id="armState" class="arm-state">未开启自动</span>
       <span id="chainInfo" class="mono muted">—</span>
     </div>
+    <div id="txStatus" class="tx-status hidden" role="status" aria-live="polite">
+      <div class="tx-status-head"><span id="txStatusIcon" class="tx-status-icon">…</span><b id="txStatusTitle">—</b></div>
+      <div id="txStatusText" class="tx-status-text"></div>
+      <div id="txStatusMeta" class="tx-status-meta mono"></div>
+    </div>
   </section>
 
   <section class="grid-4">
@@ -108,6 +113,21 @@
     <div class="modal-actions">
       <a id="winLink" class="btn ghost" target="_blank" rel="noopener">链上查看</a>
       <button id="winClose" class="btn primary" type="button">知道了</button>
+    </div>
+  </div>
+</div>
+
+<div id="resultModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="resultTitle">
+  <div id="resultBox" class="modal-box result-box info">
+    <div id="resultIcon" class="win-icon info">i</div>
+    <h3 id="resultTitle">—</h3>
+    <div id="resultMsg" class="result-msg muted">—</div>
+    <dl id="resultKv" class="modal-kv hidden">
+      <dt>交易哈希</dt><dd id="resultHash" class="mono">—</dd>
+    </dl>
+    <div class="modal-actions">
+      <a id="resultLink" class="btn ghost hidden" target="_blank" rel="noopener">链上查看</a>
+      <button id="resultClose" class="btn primary" type="button">知道了</button>
     </div>
   </div>
 </div>

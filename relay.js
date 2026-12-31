@@ -70,6 +70,7 @@
     sending: false,
     busyKind: "",
     sentGasGwei: null,
+    testAskOpen: false,
     txHash: null,
     polling: false,
     pollBusy: false,
@@ -384,6 +385,22 @@
     }
     $("resultModal").classList.remove("hidden");
   }
+  function askConfirm(title, message, okLabel) {
+    return new Promise((resolve) => {
+      $("confirmTitle").textContent = title || "";
+      $("confirmText").textContent = message || "";
+      $("confirmOk").textContent = okLabel || "确认";
+      $("confirmModal").classList.remove("hidden");
+      const finish = (value) => {
+        $("confirmModal").classList.add("hidden");
+        $("confirmOk").onclick = null;
+        $("confirmCancel").onclick = null;
+        resolve(value);
+      };
+      $("confirmOk").onclick = () => finish(true);
+      $("confirmCancel").onclick = () => finish(false);
+    });
+  }
   function loadLastStatus() {
     try {
       const raw = localStorage.getItem(STATUS_KEY);
@@ -692,8 +709,16 @@
 
   async function testRelay() {
     if (state.sending || state.armed || state.txHash) return;
+    if (state.testAskOpen) return;
     if (!state.me || !state.provider) { log("请先连接 OKX 钱包", "warn"); return; }
-    if (!window.confirm("将通过 OKX 发送一笔 0 DAI 自转账，用来测试交易是否真的经过我们的中继。它会消耗少量 DAI 并把 nonce +1。继续吗？")) return;
+    state.testAskOpen = true;
+    const confirmed = await askConfirm(
+      "测试中继：0 元自转账",
+      "将通过 OKX 发送一笔 0 DAI 自转账，用来测试交易是否真的经过我们的中继。它会消耗少量 DAI 并把 nonce +1。继续吗？",
+      "确认测试"
+    );
+    state.testAskOpen = false;
+    if (!confirmed) { log("你取消了中继测试确认。", "warn"); return; }
     const gasWei = selectedGasWei();
     if (gasWei == null) { log("请先填写有效的 gasPrice", "warn"); return; }
     const setGwei = Number(gasWei) / 1e9;

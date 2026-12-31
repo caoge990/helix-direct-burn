@@ -8,3 +8,4 @@ input[type=text]:focus{border-color:#e08a42;box-shadow:0 0 0 3px rgba(217,88,12,
 .btn-row #btnArm{flex-basis:100%}
 .hero .countdown.open-label{font:800 30px/1.4 -apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;letter-spacing:0;padding:12px 0 6px;color:var(--ok)}
 @media(max-width:420px){.hero .countdown.open-label{font-size:26px}}
+.confirm-box .confirm-actions{margin-top:16px}

@@ -60,6 +60,7 @@
     relay: null,
     relayFetchedAt: 0,
     relaySkewSec: 0,
+    relaySuggestedGasGwei: null,
     windowLocalMs: null,
     triggerLocalMs: null,
     nextWindowChainTs: null,
@@ -260,6 +261,8 @@
     state.relay = j;
     state.relayFetchedAt = fetchedAt;
     state.relaySkewSec = fetchedAt / 1000 - Number(j.chainNow);
+    const suggested = Number(j.suggestedGasPriceGwei);
+    state.relaySuggestedGasGwei = Number.isFinite(suggested) && suggested > 0 ? suggested : null;
     const inFlight = !!state.txHash || (state.sending && state.busyKind === "burn");
     if (!inFlight) {
       state.nextWindowChainTs = Number(j.nextWindowChainTs);
@@ -506,7 +509,7 @@
 
     $("reserve").textContent = e.reserve == null ? "—" : fmtDai(e.reserve);
     $("minGas").textContent = e.minGwei == null ? "—" : e.minGwei + " gwei";
-    $("gasHint").textContent = "默认建议 500 gwei；OKX 可能把页面 gasPrice 改成它自己的默认值。最终确认前请在 OKX 弹窗里核对网络费用（必要时选“自定义”填 500 gwei，Gas limit 450,000）。";
+    $("gasHint").textContent = "中继向 OKX 建议的默认 gasPrice：" + (state.relaySuggestedGasGwei == null ? "未配置" : state.relaySuggestedGasGwei + " gwei") + "；页面当前设置 " + ($("gasPrice").value || "—") + " gwei。OKX 可能采用网络建议值并覆盖页面设置；最终以 OKX 确认页和实际记录为准（不一致时请用“网络费用 → 自定义”），Gas limit 保持 450,000。";
 
     if (state.lastError) $("armHint").textContent = state.lastError;
     else if (!state.relay) $("armHint").textContent = "先填写中继 RPC 地址并点“检测中继”，再连接 OKX、检查资格。";

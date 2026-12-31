@@ -1,0 +1,10 @@
+body.relay-page{padding-bottom:calc(28px + env(safe-area-inset-bottom))}
+input[type=text]{flex:1;min-width:160px;background:var(--field);border:1px solid #e2d9c8;border-radius:10px;padding:10px 12px;color:#221d14;font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;outline:none}
+input[type=text]::placeholder{color:#aaa08e}
+input[type=text]:focus{border-color:#e08a42;box-shadow:0 0 0 3px rgba(217,88,12,.12);background:#fff}
+.gas-row input[type=text]{width:100%}
+.btn.big{flex:1}
+#btnArm{width:100%}
+.btn-row #btnArm{flex-basis:100%}
+.hero .countdown.open-label{font:800 30px/1.4 -apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;letter-spacing:0;padding:12px 0 6px;color:var(--ok)}
+@media(max-width:420px){.hero .countdown.open-label{font-size:26px}}

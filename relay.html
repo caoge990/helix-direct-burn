@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0e13" />
+  <title>HELIX 提前签中继</title>
+  <link rel="stylesheet" href="./direct.css" />
+  <link rel="stylesheet" href="./relay.css" />
+</head>
+<body class="relay-page">
+<header class="top">
+  <div class="brand"><span class="live-dot"></span><b>HELIX 提前签中继</b><span class="ver">中继模式</span></div>
+  <div class="top-right">
+    <a href="./direct.html" class="mini-link">旧直连页</a>
+    <span id="addr" class="addr">未连接</span>
+  </div>
+</header>
+
+<main class="page">
+  <section class="card hero">
+    <div class="hero-head"><span>距离下一窗口开放</span><span id="phasePill" class="pill">读取中</span></div>
+    <div id="countdown" class="countdown">--:--:--</div>
+    <div id="nextOpen" class="muted">—</div>
+    <div class="hero-foot">
+      <span id="armState" class="arm-state">未开启提前签</span>
+      <span id="chainInfo" class="mono muted">—</span>
+    </div>
+    <div id="txStatus" class="tx-status hidden" role="status" aria-live="polite">
+      <div class="tx-status-head"><span id="txStatusIcon" class="tx-status-icon">…</span><b id="txStatusTitle">—</b></div>
+      <div id="txStatusText" class="tx-status-text"></div>
+      <div id="txStatusMeta" class="tx-status-meta mono"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><b>1. 自建 RPC 中继</b><span id="relayBadge" class="pill">未连接</span></div>
+    <label class="field-label" for="relayRpcUrl">中继 RPC 地址（OKX 的 Anubis RPC 也要填这个）</label>
+    <div class="gas-row">
+      <input id="relayRpcUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://…/rpc/…" />
+      <button id="btnCopyRpc" class="btn ghost small" type="button">复制 RPC</button>
+    </div>
+    <div id="relayHint" class="hint">先把 OKX 的 Anubis 网络 RPC 改成上面的中继地址，再点下面检测。只用于这个专用钱包，抢完改回公共 RPC。</div>
+    <div class="btn-row">
+      <button id="btnRelayCheck" class="btn" type="button">检测中继</button>
+      <button id="btnTest" class="btn ghost" type="button" disabled>测试中继：0 元自转账</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><b>2. 钱包与资格</b><span id="checkSummary" class="mono muted">—</span></div>
+    <ul id="checklist" class="checklist"></ul>
+    <div class="btn-row">
+      <button id="btnConnect" class="btn ghost" type="button">连接 OKX</button>
+      <button id="btnRefresh" class="btn ghost" type="button">刷新链上状态</button>
+    </div>
+    <div id="walletHint" class="hint">连接 OKX 后读取资格；这里不要求等到窗口开放才签，但只有窗口前才能交给中继。</div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><b>3. 提前签设置</b><span class="muted small">窗口前约 45 秒弹 OKX</span></div>
+    <label class="field-label" for="gasPrice">gasPrice（gwei）</label>
+    <div class="gas-row">
+      <input id="gasPrice" type="number" inputmode="decimal" min="1" step="1" placeholder="500" autocomplete="off" />
+      <button id="btnUseGas" class="btn ghost small" type="button">设为 500</button>
+    </div>
+    <div id="gasHint" class="hint">—</div>
+    <div class="cost-grid">
+      <div><span>钱包需预留</span><b id="reserve">—</b></div>
+      <div><span>中继最低 gasPrice</span><b id="minGas">—</b></div>
+    </div>
+    <div class="hint">确认框出现后可以慢慢点确认；中继会暂存已签名交易，并在 11:59:00 左右广播。弹窗后不要在 OKX 再发其他交易。</div>
+    <div id="armHint" class="hint">先完成中继检测和钱包资格检查，再开启提前签。</div>
+    <div class="btn-row">
+      <button id="btnArm" class="btn primary big" type="button" disabled>开启提前签</button>
+      <button id="btnStop" class="btn red hidden" type="button">停止</button>
+    </div>
+  </section>
+
+  <details class="card log-card">
+    <summary>过程记录（出问题时可截图）</summary>
+    <div id="log" class="log"></div>
+  </details>
+
+  <p class="foot">
+    自建 RPC 中继模式 · 中继看不到私钥，但能暂存/延迟你钱包的 Anubis 交易 · 仅用于专用钱包，抢完请把 OKX RPC 改回公共节点 · 非官方工具 · 燃烧 500 LGNS 不可逆。
+  </p>
+</main>
+
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+<div id="resultModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="resultTitle">
+  <div id="resultBox" class="modal-box result-box info">
+    <div id="resultIcon" class="win-icon info">i</div>
+    <h3 id="resultTitle">—</h3>
+    <div id="resultMsg" class="result-msg muted">—</div>
+    <dl id="resultKv" class="modal-kv hidden">
+      <dt>交易哈希</dt><dd id="resultHash" class="mono">—</dd>
+    </dl>
+    <div class="modal-actions">
+      <a id="resultLink" class="btn ghost hidden" target="_blank" rel="noopener">链上查看</a>
+      <button id="resultClose" class="btn primary" type="button">知道了</button>
+    </div>
+  </div>
+</div>
+
+<script src="./relay.js"></script>
+</body>
+</html>

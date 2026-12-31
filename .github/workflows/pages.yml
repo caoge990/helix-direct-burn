@@ -24,7 +24,7 @@ jobs:
       - name: Prepare static site
         run: |
           mkdir -p dist
-          cp index.html direct.css direct.js dist/
+          cp index.html direct.css direct.js relay.html relay.css relay.js dist/
 
       - name: Configure Pages
         uses: actions/configure-pages@v5

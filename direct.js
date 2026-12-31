@@ -851,10 +851,20 @@
     }
     el.classList.remove("open-label");
     const cooled = !!state.me && state.cooldown && state.nextEligibleLocalTs != null;
+    if (state.cooldown && !cooled) {
+      el.textContent = "--:--:--";
+      el.classList.remove("near");
+      return;
+    }
     const targetLocal = cooled ? state.nextEligibleLocalTs : state.targetLocalTs;
     let sec = null;
     if (targetLocal != null) sec = Math.max(0, targetLocal - Math.floor(Date.now() / 1000));
-    if (!cooled && state.phase === "open") sec = 0;
+    if (!cooled && state.phase === "before" && sec === 0) {
+      el.textContent = "正在确认窗口";
+      el.classList.add("open-label");
+      el.classList.remove("near");
+      return;
+    }
     el.textContent = sec == null ? "--:--:--" : fmtCountdown(sec);
     el.classList.toggle("near", sec != null && sec <= 60 && (cooled || state.phase === "before"));
   }

@@ -3,8 +3,9 @@
 Anubis Chain（chainId 6714）上 HELIX 的直接燃烧单页：连接浏览器钱包，直接调用 `LEDGER.burnForPower(500e9)` 燃烧 500 LGNS。
 
 - 线上地址：**https://caoge990.github.io/helix-direct-burn/**
+- 中继模式页：**https://caoge990.github.io/helix-direct-burn/relay.html**（需在电脑上另运行自建 RPC 中继并填入地址）
 - 行情看板：**https://caoge990.github.io/helix-burn-radar/**
-- 本仓库是**纯静态站点**：GitHub Pages 只托管 `index.html`、`direct.css`、`direct.js`，没有后端、数据库或 operator 私钥。
+- 本仓库是**纯静态站点**：GitHub Pages 托管 `index.html`、`direct.css`、`direct.js` 以及 `relay.html`、`relay.css`、`relay.js`，没有后端、数据库或 operator 私钥。中继模式页只是一个前端；自建 RPC 中继（`E:\deepseekfiles\helix-rpc-relay`，本机 Node 服务 + 临时 HTTPS 隧道）不在本仓库，也不托管在 GitHub Pages。
 - 页面不含任何私钥或助记词；所有授权与燃烧交易都必须由用户在自己的浏览器钱包中确认。
 
 ## 功能
@@ -23,7 +24,8 @@ Anubis Chain（chainId 6714）上 HELIX 的直接燃烧单页：连接浏览器�
 - **不是官方工具**，与 AWAKE HELIX 无关。
 - 500 LGNS 燃烧不可逆。
 - 直接模式不使用 EIP-7702 委托、operator 或离线签名包。
-- 本页没有托管节点/中继：钱包只在窗口开放、链上模拟通过时弹出（约 11:59:00 后 1 秒内），不会提前几十秒弹出。自动模式需要页面保持前台打开，且打开它的设备不能睡眠；关闭页面或设备休眠后自动模式停止。
+- 直接模式（`index.html`）没有托管节点/中继：钱包只在窗口开放、链上模拟通过时弹出（约 11:59:00 后 1 秒内），不会提前几十秒弹出。自动模式需要页面保持前台打开，且打开它的设备不能睡眠；关闭页面或设备休眠后自动模式停止。
+- 中继模式（`relay.html`）在窗口前约 45 秒弹 OKX 确认，已签名交易先由自建中继暂存，到 11:59 自动广播。中继看不到私钥，但能看到/延迟钱包的 Anubis 交易，且中继和隧道必须全程在线；只用于专用小额钱包，抢完应把 OKX RPC 改回公共节点。
 - 页面只在浏览器内读取公共 Anubis RPC 并调用钱包签名；如果交易停留在 pending，请在钱包内取消/加速，不要连续重复发送。
 - 选择低价可能抢不到；是否成交以链上回执为准。
 
@@ -40,7 +42,7 @@ python -m http.server 8799
 
 ## 部署
 
-推送到 `main` 或手动运行 GitHub Actions 工作流 `Deploy HELIX Direct Burn to GitHub Pages` 即可。工作流只把三个静态文件复制到 `dist/` 并部署到 GitHub Pages。
+推送到 `main` 或手动运行 GitHub Actions 工作流 `Deploy HELIX Direct Burn to GitHub Pages` 即可。工作流把直接页和中继页所需的静态文件复制到 `dist/` 并部署到 GitHub Pages。
 
 原始来源：`E:\deepseekfiles\awake-helix-platform\public\direct.*`（本地管理平台中的同一页面；本地版也继续可用）。
 

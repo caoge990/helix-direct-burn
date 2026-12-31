@@ -258,9 +258,12 @@
     state.relay = j;
     state.relayFetchedAt = fetchedAt;
     state.relaySkewSec = fetchedAt / 1000 - Number(j.chainNow);
-    state.nextWindowChainTs = Number(j.nextWindowChainTs);
-    state.windowLocalMs = (Number(j.nextWindowChainTs) + state.relaySkewSec) * 1000;
-    state.triggerLocalMs = state.windowLocalMs - LEAD_MS;
+    const inFlight = !!state.txHash || (state.sending && state.busyKind === "burn");
+    if (!inFlight) {
+      state.nextWindowChainTs = Number(j.nextWindowChainTs);
+      state.windowLocalMs = (Number(j.nextWindowChainTs) + state.relaySkewSec) * 1000;
+      state.triggerLocalMs = state.windowLocalMs - LEAD_MS;
+    }
     state.lastRelayError = null;
   }
 
@@ -420,8 +423,17 @@
     $("addr").textContent = state.me ? shortAddr(state.me) : "未连接";
     $("addr").title = state.me || "";
     $("chainInfo").textContent = state.relay ? "校时：本机相对中继快 " + state.relaySkewSec.toFixed(1) + " 秒 · epoch " + (state.epoch == null ? "—" : state.epoch) : "中继未连接";
-    $("phasePill").textContent = !state.relayCfg ? "中继未连接" : !state.relay ? "等待检测" : (now < state.triggerLocalMs ? "等待提前签" : (now < state.windowLocalMs ? "可提前签" : "窗口开放/刷新中"));
-    $("phasePill").className = "pill" + (!state.relay ? "" : (now < state.triggerLocalMs ? "" : (now < state.windowLocalMs ? " warn" : " ok")));
+    let phaseText = "中继未连接";
+    let phaseClass = "pill";
+    if (state.sending && state.busyKind === "burn") { phaseText = "等待钱包确认"; phaseClass += " warn"; }
+    else if (state.txHash) { phaseText = "中继处理中"; phaseClass += " warn"; }
+    else if (!state.relayCfg) { phaseText = "中继未连接"; }
+    else if (!state.relay) { phaseText = "等待检测"; }
+    else if (now < state.triggerLocalMs) { phaseText = "等待提前签"; }
+    else if (now < state.windowLocalMs) { phaseText = "可提前签"; phaseClass += " warn"; }
+    else { phaseText = "窗口开放/刷新中"; phaseClass += " ok"; }
+    $("phasePill").textContent = phaseText;
+    $("phasePill").className = phaseClass;
     $("armState").textContent = state.sending ? "正在等待钱包确认" : (state.armed ? "已开启提前签 · 到点弹 OKX" : (state.txHash ? "已交给中继，等待广播" : "未开启提前签"));
     $("nextOpen").textContent = state.windowLocalMs
       ? "窗口 " + fmtBj(state.nextWindowChainTs) + "（UTC+8） · 提前签时点 " + fmtLocal(state.triggerLocalMs)

@@ -69,6 +69,7 @@
     armedWindowChainTs: null,
     sending: false,
     busyKind: "",
+    sentGasGwei: null,
     txHash: null,
     polling: false,
     pollBusy: false,
@@ -679,13 +680,14 @@
   async function publicTx(hash) {
     try { return await rpc("eth_getTransactionByHash", [hash]); } catch (_) { return null; }
   }
-  async function relayHasTestEvent(hash) {
-    if (!state.relayCfg) return false;
+  async function relayTestEvent(hash) {
+    if (!state.relayCfg) return null;
     try {
       const r = await fetch(state.relayCfg.base + "/api/events/" + encodeURIComponent(state.relayCfg.token) + "?limit=100", { cache: "no-store" });
       const j = await r.json();
-      return !!(j && j.ok && (j.events || []).some((e) => e.event === "test-self-transfer" && String(e.hash || "").toLowerCase() === String(hash).toLowerCase()));
-    } catch (_) { return false; }
+      if (!j || !j.ok) return null;
+      return (j.events || []).find((e) => e.event === "test-self-transfer" && String(e.hash || "").toLowerCase() === String(hash).toLowerCase()) || null;
+    } catch (_) { return null; }
   }
 
   async function testRelay() {
@@ -694,6 +696,7 @@
     if (!window.confirm("将通过 OKX 发送一笔 0 DAI 自转账，用来测试交易是否真的经过我们的中继。它会消耗少量 DAI 并把 nonce +1。继续吗？")) return;
     const gasWei = selectedGasWei();
     if (gasWei == null) { log("请先填写有效的 gasPrice", "warn"); return; }
+    const setGwei = Number(gasWei) / 1e9;
     state.sending = true; state.busyKind = "test";
     setTxStatus("info", "中继测试：等待 OKX 确认", "即将发送一笔 0 DAI 自转账。请在 OKX 中确认；如果页面要求自定义网络费，可把 gasPrice 设为 " + $("gasPrice").value + " gwei、Gas limit 21000。", "", { pending: true });
     log("开始中继测试：弹出 OKX 确认框（0 DAI 自转账）。", "warn");
@@ -706,7 +709,8 @@
       log("测试交易已返回哈希：" + hash, "ok");
       setTxStatus("info", "测试交易已发送，等待链上确认", "正在等待公共链回执，同时核验中继是否记录到这笔测试交易。", hash, { pending: true });
       const rc = await publicReceipt(hash, 120000);
-      const viaRelay = await relayHasTestEvent(hash);
+      const testEvent = await relayTestEvent(hash);
+      const viaRelay = !!testEvent;
       if (!viaRelay) {
         log("中继没有记录这笔测试交易。你的 OKX 很可能仍在用别的 RPC，而不是我们的中继。", "bad");
         if (rc && rc.status === "0x1") {
@@ -720,9 +724,19 @@
           showResult("warn", "测试未确认", "没有拿到链上回执，中继也没有看到这笔测试交易；请检查 OKX 的 Anubis RPC 是否指向中继，并到钱包交易记录核对。", { hash });
         }
       } else if (rc && rc.status === "0x1") {
-        log("中继测试通过：交易经中继转发并成功上链。", "ok");
-        setTxStatus("ok", "中继测试通过", "0 DAI 自转账已由中继转发并成功上链。OKX 的 Anubis RPC 已指向我们的中继。", hash, {});
-        showResult("ok", "中继测试通过", "这笔 0 DAI 自转账经过了我们的中继并成功上链。现在可以使用提前签；建议下一步先测试提前签页面本身。", { hash });
+        const actualGwei = testEvent ? Number(testEvent.gasPriceGwei) : NaN;
+        const mismatch = Number.isFinite(actualGwei) && Math.abs(actualGwei - setGwei) > Math.max(0.001, setGwei * 0.001);
+        if (mismatch) {
+          const msg = "交易已经通过中继并成功上链，但中继记录的实际 gasPrice 是 " + actualGwei + " gwei，不是页面设置的 " + setGwei + " gwei。OKX 可能在确认时覆盖了费用。明天燃烧前请在 OKX 确认页点“网络费用 → 自定义”，改回你设置的值（至少 100 gwei），Gas limit 保持 450000。";
+          log("中继测试通过，但 gasPrice 不一致：实际 " + actualGwei + " gwei / 页面设置 " + setGwei + " gwei", "warn");
+          setTxStatus("warn", "中继测试通过，但 OKX 改写了 gasPrice", msg, hash, {});
+          showResult("warn", "中继测试通过，但 gasPrice 不一致", msg, { hash });
+        } else {
+          const g = Number.isFinite(actualGwei) ? actualGwei + " gwei" : "未知";
+          log("中继测试通过：交易经中继转发并成功上链，实际 gasPrice " + g + "（页面设置 " + setGwei + " gwei）", "ok");
+          setTxStatus("ok", "中继测试通过", "0 DAI 自转账已由中继转发并成功上链。OKX 实际 gasPrice：" + g + "（页面设置 " + setGwei + " gwei）。", hash, {});
+          showResult("ok", "中继测试通过", "这笔 0 DAI 自转账经过了我们的中继并成功上链。实际 gasPrice：" + g + "（页面设置 " + setGwei + " gwei）。现在可以使用提前签。", { hash });
+        }
       } else if (rc) {
         setTxStatus("bad", "中继测试交易回滚", "中继已记录并转发，但链上执行回滚。", hash, {});
         showResult("bad", "测试交易回滚", "中继记录到测试交易并转发了，但交易在链上回滚。", { hash });
@@ -763,16 +777,22 @@
             : entry.status === "unconfirmed"
               ? "中继已广播，但约 90 秒内没有确认到回执；请到链上浏览器核对。"
               : "中继已过期或未广播这笔交易。";
+    const gasNote = entry.gasPriceGwei != null
+      ? " 中继记录的实际 gasPrice：" + entry.gasPriceGwei + " gwei" +
+        (state.sentGasGwei != null ? "（页面设置 " + state.sentGasGwei + " gwei）" : "") +
+        (state.sentGasGwei != null && Math.abs(Number(entry.gasPriceGwei) - state.sentGasGwei) > Math.max(0.001, state.sentGasGwei * 0.001) ? "，与页面设置不一致！" : "") + "。"
+      : "";
+    const fromTextWithGas = fromText + gasNote;
     const map = {
-      held: ["info", "已交给中继，等待 11:59 广播", fromText, false],
-      broadcast: ["info", "中继已广播，等待链上确认", fromText, false],
-      "broadcast-failed": ["warn", "中继尚未被公共节点接受，正在重试", fromText, false],
-      success: ["ok", "抢到了：已上链成功", fromText + (entry.blockNumber != null ? " 区块 " + entry.blockNumber + "。" : ""), true],
-      reverted: ["bad", "交易失败：已上链但回滚", fromText, true],
-      unconfirmed: ["warn", "中继已广播，但暂未确认", fromText, true],
-      expired: ["warn", "本窗口已错过，中继未广播", fromText, true],
+      held: ["info", "已交给中继，等待 11:59 广播", fromTextWithGas, false],
+      broadcast: ["info", "中继已广播，等待链上确认", fromTextWithGas, false],
+      "broadcast-failed": ["warn", "中继尚未被公共节点接受，正在重试", fromTextWithGas, false],
+      success: ["ok", "抢到了：已上链成功", fromTextWithGas + (entry.blockNumber != null ? " 区块 " + entry.blockNumber + "。" : ""), true],
+      reverted: ["bad", "交易失败：已上链但回滚", fromTextWithGas, true],
+      unconfirmed: ["warn", "中继已广播，但暂未确认", fromTextWithGas, true],
+      expired: ["warn", "本窗口已错过，中继未广播", fromTextWithGas, true],
     };
-    const [kind, title, text, final] = map[entry.status] || ["warn", "中继状态未知", fromText, false];
+    const [kind, title, text, final] = map[entry.status] || ["warn", "中继状态未知", fromTextWithGas, false];
     setTxStatus(kind, title, text, hash, { pending: !final });
     if (!final && entry.status === "held" && !state.heldModalShown) {
       state.heldModalShown = true;
@@ -842,7 +862,9 @@
     state.sending = true; state.busyKind = "burn";
     clearWalletWaitNotice();
     state.lastError = null;
-    setTxStatus("info", "等待 OKX 确认燃烧", "已到提前签时点：请在 OKX 确认 500 LGNS 燃烧交易。确认后交易会先交给中继，窗口开放时由中继广播。", "", { pending: true });
+    const gasWeiEarly = selectedGasWei();
+    const gasText = gasWeiEarly != null ? (Number(gasWeiEarly) / 1e9).toFixed(3) : "—";
+    setTxStatus("info", "等待 OKX 确认燃烧", "已到提前签时点：请在 OKX 确认 500 LGNS 燃烧交易（gasPrice " + gasText + " gwei，Gas limit 450000）。确认后交易会先交给中继，窗口开放时由中继广播。", "", { pending: true });
     log("到达提前签时点：弹出 OKX 确认框（500 LGNS 燃烧交易）。确认后不要离开页面。", "warn");
     render();
     startWalletWaitNotice();
@@ -850,6 +872,7 @@
       await ensureChain(state.provider);
       const gasWei = selectedGasWei();
       if (gasWei == null) throw new Error("gasPrice 无效");
+      state.sentGasGwei = Number(gasWei) / 1e9;
       const e = eligibility();
       if (!e.ready) throw new Error("资格/中继条件不满足：" + missingText(e));
       const data = SEL.burnForPower + u256(AMOUNT);
